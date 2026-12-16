@@ -31,8 +31,14 @@ function Restart-PowerToys {
     Stop-Process -Name "PowerToys*", "PowerLessToy*" -Force -ErrorAction SilentlyContinue
     Start-Sleep -Seconds 2
 
-    $ptExe = Join-Path $env:LOCALAPPDATA "PowerToys\PowerToys.exe"
-    if (Test-Path $ptExe) {
+    $ptCandidates = @(
+        (Join-Path $env:LOCALAPPDATA "PowerToys\PowerToys.exe"),
+        (Join-Path $env:LOCALAPPDATA "Programs\PowerToys\PowerToys.exe"),
+        (Join-Path $env:ProgramFiles "PowerToys\PowerToys.exe")
+    )
+    $ptExe = $ptCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+
+    if ($ptExe) {
         # 尝试通过已配置的交互式计划任务启动，避免 Session 0 隔离
         $task = Get-ScheduledTask -TaskName "StartPowerToys" -ErrorAction SilentlyContinue
         if ($task) {
@@ -40,8 +46,10 @@ function Restart-PowerToys {
             Write-Host "计划任务 StartPowerToys 启动成功。" -ForegroundColor Green
         } else {
             Start-Process $ptExe
-            Write-Host "PowerToys.exe 启动成功。" -ForegroundColor Green
+            Write-Host "PowerToys.exe 启动成功: $ptExe" -ForegroundColor Green
         }
+    } else {
+        Write-Warning "未检测到 PowerToys.exe，请手动启动 PowerToys。"
     }
 }
 
@@ -76,10 +84,40 @@ if ($Action -eq "Disable") {
         New-Item -ItemType Directory -Path $kbmDir -Force | Out-Null
     }
 
+    $targetCodes = $targetShortcuts | ForEach-Object { $_.Code }
+
+    # 读取已有 default.json 以保留用户现有的 Keyboard Manager 规则
+    $existingRemapKeys = @()
+    $existingRemapKeysToText = @()
+    $existingGlobal = @()
+    $existingAppSpecific = @()
+
+    if (Test-Path $defaultJsonPath) {
+        try {
+            $existing = Get-Content $defaultJsonPath -Raw -Encoding utf8 | ConvertFrom-Json
+            if ($existing.remapKeys -and $existing.remapKeys.inProcess) {
+                $existingRemapKeys = @($existing.remapKeys.inProcess)
+            }
+            if ($existing.remapKeysToText -and $existing.remapKeysToText.inProcess) {
+                $existingRemapKeysToText = @($existing.remapKeysToText.inProcess)
+            }
+            if ($existing.remapShortcuts) {
+                if ($existing.remapShortcuts.global) {
+                    $existingGlobal = @($existing.remapShortcuts.global | Where-Object { $targetCodes -notcontains $_.originalKeys })
+                }
+                if ($existing.remapShortcuts.appSpecific) {
+                    $existingAppSpecific = @($existing.remapShortcuts.appSpecific)
+                }
+            }
+        } catch {
+            Write-Warning "读取现有 default.json 失败，将使用新配置结构: $($_.Exception.Message)"
+        }
+    }
+
     # 构造禁用映射（newRemapKeys 为空字符串即代表 Disable / 吞噬按键）
-    $globalRemaps = @()
+    $mergedGlobal = @($existingGlobal)
     foreach ($sc in $targetShortcuts) {
-        $globalRemaps += @{
+        $mergedGlobal += @{
             originalKeys = $sc.Code
             newRemapKeys = ""
         }
@@ -87,16 +125,16 @@ if ($Action -eq "Disable") {
     }
 
     $kbmConfig = @{
-        remapKeys = @{ inProcess = @() }
-        remapKeysToText = @{ inProcess = @() }
+        remapKeys = @{ inProcess = $existingRemapKeys }
+        remapKeysToText = @{ inProcess = $existingRemapKeysToText }
         remapShortcuts = @{
-            global = $globalRemaps
-            appSpecific = @()
+            global = $mergedGlobal
+            appSpecific = $existingAppSpecific
         }
     }
 
-    $kbmConfig | ConvertTo-Json -Depth 5 | Set-Content $defaultJsonPath -Encoding utf8
-    Write-Host "规则已写入: $defaultJsonPath" -ForegroundColor Green
+    $kbmConfig | ConvertTo-Json -Depth 10 | Set-Content $defaultJsonPath -Encoding utf8
+    Write-Host "规则已合并写入: $defaultJsonPath" -ForegroundColor Green
 
     # 启用 settings.json 中的 Keyboard Manager
     if (Test-Path $settingsPath) {
@@ -122,16 +160,44 @@ if ($Action -eq "Restore") {
     Write-Host "==========================================================" -ForegroundColor Cyan
 
     if (Test-Path $defaultJsonPath) {
-        $emptyConfig = @{
-            remapKeys = @{ inProcess = @() }
-            remapKeysToText = @{ inProcess = @() }
+        $targetCodes = $targetShortcuts | ForEach-Object { $_.Code }
+        $existingRemapKeys = @()
+        $existingRemapKeysToText = @()
+        $remainingGlobal = @()
+        $existingAppSpecific = @()
+
+        try {
+            $existing = Get-Content $defaultJsonPath -Raw -Encoding utf8 | ConvertFrom-Json
+            if ($existing.remapKeys -and $existing.remapKeys.inProcess) {
+                $existingRemapKeys = @($existing.remapKeys.inProcess)
+            }
+            if ($existing.remapKeysToText -and $existing.remapKeysToText.inProcess) {
+                $existingRemapKeysToText = @($existing.remapKeysToText.inProcess)
+            }
+            if ($existing.remapShortcuts) {
+                if ($existing.remapShortcuts.global) {
+                    $remainingGlobal = @($existing.remapShortcuts.global | Where-Object {
+                        -not ($targetCodes -contains $_.originalKeys -and [string]::IsNullOrEmpty($_.newRemapKeys))
+                    })
+                }
+                if ($existing.remapShortcuts.appSpecific) {
+                    $existingAppSpecific = @($existing.remapShortcuts.appSpecific)
+                }
+            }
+        } catch {
+            Write-Warning "读取现有 default.json 失败: $($_.Exception.Message)"
+        }
+
+        $updatedConfig = @{
+            remapKeys = @{ inProcess = $existingRemapKeys }
+            remapKeysToText = @{ inProcess = $existingRemapKeysToText }
             remapShortcuts = @{
-                global = @()
-                appSpecific = @()
+                global = $remainingGlobal
+                appSpecific = $existingAppSpecific
             }
         }
-        $emptyConfig | ConvertTo-Json -Depth 5 | Set-Content $defaultJsonPath -Encoding utf8
-        Write-Host "已清空快捷键屏蔽规则。" -ForegroundColor Green
+        $updatedConfig | ConvertTo-Json -Depth 10 | Set-Content $defaultJsonPath -Encoding utf8
+        Write-Host "已移除 PowerLessToy 添加的快捷键屏蔽规则（保留其他用户自定义规则）。" -ForegroundColor Green
     }
 
     Restart-PowerToys

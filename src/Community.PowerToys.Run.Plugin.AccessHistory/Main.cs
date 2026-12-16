@@ -7,6 +7,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Loader;
 using System.Windows.Input;
+using ManagedCommon;
 using PowerLessToy.AccessHistory.App;
 using Wox.Plugin;
 
@@ -19,6 +20,8 @@ public class Main : IPlugin, IDisposable
     private PluginInitContext? _context;
     private AccessTracker? _tracker;
     private DatabaseManager? _db;
+    private string _iconPath = "Images\\history.dark.png";
+    private bool _disposed;
 
     public string Name => "Access History";
     public string Description => "Open the File/Folder Access History Dashboard";
@@ -169,7 +172,9 @@ public class Main : IPlugin, IDisposable
 
     public void Init(PluginInitContext context)
     {
-        _context = context;
+        _context = context ?? throw new ArgumentNullException(nameof(context));
+        _context.API.ThemeChanged += OnThemeChanged;
+        UpdateIconPath(_context.API.GetCurrentTheme());
         RegisterAssemblyLoader();
 
         string pluginDir = Path.GetDirectoryName(typeof(Main).Assembly.Location) ?? string.Empty;
@@ -199,7 +204,7 @@ public class Main : IPlugin, IDisposable
         {
             Title = "アクセス履歴パネルを開く",
             SubTitle = "Open the Access History UI",
-            IcoPath = "Images\\history.dark.png",
+            IcoPath = _iconPath,
             Action = e =>
             {
                 LaunchWpfApp();
@@ -239,8 +244,20 @@ public class Main : IPlugin, IDisposable
         }
     }
 
+    private void UpdateIconPath(Theme theme)
+    {
+        _iconPath = (theme == Theme.Light || theme == Theme.HighContrastWhite)
+            ? "Images\\history.light.png"
+            : "Images\\history.dark.png";
+    }
+
+    private void OnThemeChanged(Theme currentTheme, Theme newTheme) => UpdateIconPath(newTheme);
+
     public void Dispose()
     {
+        if (_disposed) return;
+        _disposed = true;
+
         try
         {
             AccessHistoryLogger.LogInfo("AccessHistory plugin Dispose called. Stopping tracker...");
@@ -250,5 +267,16 @@ public class Main : IPlugin, IDisposable
         {
             AccessHistoryLogger.LogError("Error in AccessHistory plugin Dispose", ex);
         }
+
+        try
+        {
+            if (_context?.API != null)
+            {
+                _context.API.ThemeChanged -= OnThemeChanged;
+            }
+        }
+        catch { }
+
+        GC.SuppressFinalize(this);
     }
 }

@@ -1,0 +1,14 @@
+{
+  "ID": "E7A94F2B1C3D4E889012ABCD5678EF01",
+  "ActionKeyword": "ev",
+  "IsGlobal": true,
+  "Name": "Everything Search",
+  "Author": "ouki0331",
+  "Version": "0.3.0",
+  "Language": "csharp",
+  "Website": "https://github.com/ouki0331/PowerLessToy",
+  "ExecuteFileName": "Community.PowerToys.Run.Plugin.Everything.dll",
+  "IcoPathDark": "Images\\everything.dark.png",
+  "IcoPathLight": "Images\\everything.light.png",
+  "DynamicLoading": false
+}

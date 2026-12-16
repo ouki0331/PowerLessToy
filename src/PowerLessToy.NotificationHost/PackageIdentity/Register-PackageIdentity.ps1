@@ -9,6 +9,7 @@ param (
 )
 
 $manifestPath = Join-Path $PSScriptRoot "appxmanifest.xml"
+$externalDir = Split-Path -Parent $PSScriptRoot
 
 if ($Unregister) {
     try {
@@ -26,8 +27,8 @@ if (!(Test-Path $manifestPath)) {
 }
 
 try {
-    Write-Host "Registering Sparse Package identity with userNotificationListener capability..." -ForegroundColor Cyan
-    Add-AppxPackage -Path $manifestPath -Register -DisableDevelopmentMode
+    Write-Host "Registering Sparse Package identity with userNotificationListener capability (ExternalLocation: $externalDir)..." -ForegroundColor Cyan
+    Add-AppxPackage -Path $manifestPath -ExternalLocation $externalDir -Register -DisableDevelopmentMode
     Write-Host "Successfully registered Package Identity for PowerLessToy.NotificationHost." -ForegroundColor Green
 } catch {
     Write-Warning "Sparse package registration returned: $($_.Exception.Message)"

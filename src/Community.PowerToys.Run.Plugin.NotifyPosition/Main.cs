@@ -3,6 +3,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using Wox.Plugin;
@@ -23,6 +24,9 @@ public class Main : IPlugin, IDisposable
     private bool Disposed { get; set; }
 
     private VirtualDesktopLoopManager? _loopManager;
+    private volatile bool _isHostAlive;
+    private long _lastHostCheckTick;
+    private int _hostCheckInFlight;
 
     public void Init(PluginInitContext context)
     {
@@ -49,11 +53,38 @@ public class Main : IPlugin, IDisposable
         {
             try
             {
-                HostController.EnsureHostRunning();
+                _isHostAlive = HostController.EnsureHostRunning();
+                Interlocked.Exchange(ref _lastHostCheckTick, Environment.TickCount64);
             }
             catch (Exception ex)
             {
                 NotifyPositionLogger.Error("HostController.EnsureHostRunning failed", ex, nameof(Init));
+            }
+        });
+    }
+
+    private void RefreshHostStatusInBackground()
+    {
+        long now = Environment.TickCount64;
+        long last = Interlocked.Read(ref _lastHostCheckTick);
+        if (now - last < 5000) return;
+        if (Interlocked.CompareExchange(ref _hostCheckInFlight, 1, 0) != 0) return;
+
+        Task.Run(async () =>
+        {
+            try
+            {
+                var (success, response) = await IpcClient.SendCommandAsync(IpcConstants.CmdPing, 800);
+                _isHostAlive = success && response.Trim() == IpcConstants.RespPong;
+                Interlocked.Exchange(ref _lastHostCheckTick, Environment.TickCount64);
+            }
+            catch
+            {
+                _isHostAlive = false;
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _hostCheckInFlight, 0);
             }
         });
     }
@@ -85,7 +116,8 @@ public class Main : IPlugin, IDisposable
         }
 
         var settings = SettingsManager.Current;
-        bool isHostAlive = IpcClient.IsHostRunning();
+        RefreshHostStatusInBackground();
+        bool isHostAlive = _isHostAlive;
 
         // 2. Empty query: Main Dashboard
         if (string.IsNullOrEmpty(search))

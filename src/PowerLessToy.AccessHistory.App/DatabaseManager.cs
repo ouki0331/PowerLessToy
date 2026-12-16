@@ -48,10 +48,18 @@ public class DatabaseManager
         }
 
         DatabasePath = Path.Combine(dbFolder, "history.db");
-        _connectionString = $"Data Source={DatabasePath}";
+        _connectionString = $"Data Source={DatabasePath};Default Timeout=5";
         AccessHistoryLogger.LogInfo($"Database configured at: '{DatabasePath}'");
 
         InitializeDatabase();
+    }
+
+    private SqliteConnection OpenConnection()
+    {
+        var connection = new SqliteConnection(_connectionString);
+        connection.Open();
+        connection.Execute("PRAGMA busy_timeout=5000;");
+        return connection;
     }
 
     private void InitializeDatabase()
@@ -61,7 +69,8 @@ public class DatabaseManager
             AccessHistoryLogger.LogInfo($"Opening SQLite connection to '{DatabasePath}' for schema initialization...");
             using var connection = new SqliteConnection(_connectionString);
             connection.Open();
-            AccessHistoryLogger.LogInfo("SQLite connection successfully opened.");
+            connection.Execute("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;");
+            AccessHistoryLogger.LogInfo("SQLite connection successfully opened (WAL mode enabled).");
 
             var createTableSql = @"
                 CREATE TABLE IF NOT EXISTS AccessRecords (
@@ -96,8 +105,7 @@ public class DatabaseManager
 
         try
         {
-            using var connection = new SqliteConnection(_connectionString);
-            connection.Open();
+            using var connection = OpenConnection();
 
             var sql = @"
                 INSERT INTO AccessRecords (Path, FileName, SourceType, AccessCount, LastAccessTime, IsHiddenFromMain)
@@ -124,11 +132,88 @@ public class DatabaseManager
         }
     }
 
+    public bool RecordAccessIfNotExists(string path, string fileName, SourceType sourceType, DateTime lastAccessTime)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return false;
+        }
+
+        try
+        {
+            using var connection = OpenConnection();
+            DateTime utcTime = lastAccessTime.Kind == DateTimeKind.Utc
+                ? lastAccessTime
+                : lastAccessTime.ToUniversalTime();
+
+            const string sql = @"
+                INSERT OR IGNORE INTO AccessRecords (Path, FileName, SourceType, AccessCount, LastAccessTime, IsHiddenFromMain)
+                VALUES (@Path, @FileName, @SourceType, 1, @LastAccessTime, 0);";
+
+            int rows = connection.Execute(sql, new
+            {
+                Path = path,
+                FileName = fileName,
+                SourceType = (int)sourceType,
+                LastAccessTime = utcTime
+            });
+
+            return rows > 0;
+        }
+        catch (Exception ex)
+        {
+            AccessHistoryLogger.LogError($"[RecordAccessIfNotExists FAILED] Path='{path}', FileName='{fileName}', SourceType={sourceType}", ex);
+            return false;
+        }
+    }
+
+    private sealed class SourceCountRow
+    {
+        public int SourceType { get; set; }
+        public int Count { get; set; }
+    }
+
+    public (int Local, int Smb, int Wsl, int Total) GetCountsBySource()
+    {
+        try
+        {
+            using var connection = OpenConnection();
+            const string sql = @"
+                SELECT SourceType, COUNT(*) AS Count
+                FROM AccessRecords
+                GROUP BY SourceType;";
+
+            int local = 0, smb = 0, wsl = 0;
+            foreach (var row in connection.Query<SourceCountRow>(sql))
+            {
+                switch ((SourceType)row.SourceType)
+                {
+                    case SourceType.Local:
+                        local = row.Count;
+                        break;
+                    case SourceType.SMB:
+                        smb = row.Count;
+                        break;
+                    case SourceType.WSL:
+                        wsl = row.Count;
+                        break;
+                }
+            }
+
+            return (local, smb, wsl, local + smb + wsl);
+        }
+        catch (Exception ex)
+        {
+            AccessHistoryLogger.LogError("Failed to query record counts by source", ex);
+            return (0, 0, 0, 0);
+        }
+    }
+
     public void SetHiddenStatus(int id, bool isHidden)
     {
         try
         {
-            using var connection = new SqliteConnection(_connectionString);
+            using var connection = OpenConnection();
             var sql = "UPDATE AccessRecords SET IsHiddenFromMain = @IsHidden WHERE Id = @Id";
             int rows = connection.Execute(sql, new { IsHidden = isHidden ? 1 : 0, Id = id });
             AccessHistoryLogger.LogInfo($"Record Id={id} hidden status set to {isHidden} (Rows={rows})");
@@ -139,11 +224,11 @@ public class DatabaseManager
         }
     }
 
-    public List<AccessRecord> GetTopRecordsForMain(SourceType sourceType, int limit = 20)
+    public List<AccessRecord> GetTopRecordsForMain(SourceType sourceType, int limit = 100)
     {
         try
         {
-            using var connection = new SqliteConnection(_connectionString);
+            using var connection = OpenConnection();
             var sql = @"
                 SELECT * FROM AccessRecords 
                 WHERE SourceType = @SourceType AND IsHiddenFromMain = 0
@@ -164,7 +249,7 @@ public class DatabaseManager
     {
         try
         {
-            using var connection = new SqliteConnection(_connectionString);
+            using var connection = OpenConnection();
             
             var keywords = query.Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
             if (keywords.Length == 0) return new List<AccessRecord>();

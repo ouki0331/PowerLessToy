@@ -4,6 +4,7 @@ using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
+using Windows.UI.Notifications.Management;
 using PowerLessToy.NotifyPosition.Core;
 using PowerLessToy.NotifyPosition.Listeners;
 using PowerLessToy.NotifyPosition.UI;
@@ -80,15 +81,24 @@ public static class Program
         {
             _stackManager = new NotificationStackManager();
 
-            // Setup listeners
-            _winRtListener = new WinRtNotificationListener();
-            _winRtListener.NotificationReceived += OnNotificationReceived;
-            _winRtListener.Start();
-
-            // Setup fallback window scanner
+            // Setup fallback window scanner (only active when WinRT listener is NOT Allowed)
             _fallbackScanner = new WindowScanNotificationFallback();
             _fallbackScanner.NotificationReceived += OnNotificationReceived;
-            _fallbackScanner.Start();
+
+            // Setup WinRT listener
+            _winRtListener = new WinRtNotificationListener();
+            _winRtListener.NotificationReceived += OnNotificationReceived;
+            _winRtListener.AccessStatusChanged += OnWinRtAccessStatusChanged;
+            _winRtListener.Start();
+
+            if (_winRtListener.AccessStatus != UserNotificationListenerAccessStatus.Allowed)
+            {
+                _fallbackScanner.Start();
+            }
+            else
+            {
+                NotifyPositionLogger.Info("WinRT listener is Allowed; WindowScanNotificationFallback kept stopped to avoid duplicates.", nameof(Program));
+            }
 
             // Setup IPC server
             _ipcServer = new IpcServer(HandleIpcCommand);
@@ -106,6 +116,23 @@ public static class Program
         catch (Exception ex)
         {
             NotifyPositionLogger.Error("Error during NotificationHost initialization", ex, nameof(Program));
+        }
+    }
+
+    private static void OnWinRtAccessStatusChanged(UserNotificationListenerAccessStatus status)
+    {
+        if (status == UserNotificationListenerAccessStatus.Allowed)
+        {
+            if (_fallbackScanner != null && _fallbackScanner.IsRunning)
+            {
+                NotifyPositionLogger.Info("WinRT UserNotificationListener access became Allowed; stopping WindowScanNotificationFallback.", nameof(Program));
+                _fallbackScanner.Stop();
+            }
+        }
+        else if (SettingsManager.Current.Enabled && _fallbackScanner != null && !_fallbackScanner.IsRunning)
+        {
+            NotifyPositionLogger.Info($"WinRT access is {status}; starting WindowScanNotificationFallback.", nameof(Program));
+            _fallbackScanner.Start();
         }
     }
 
@@ -165,7 +192,14 @@ public static class Program
         {
             SettingsManager.Update(s => s.Enabled = true);
             _winRtListener?.Start();
-            _fallbackScanner?.Start();
+            if (_winRtListener?.AccessStatus != UserNotificationListenerAccessStatus.Allowed)
+            {
+                _fallbackScanner?.Start();
+            }
+            else
+            {
+                _fallbackScanner?.Stop();
+            }
             return "OK: Notifications started";
         }
 

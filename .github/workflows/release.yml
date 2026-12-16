@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: "Release tag (e.g. v0.2.0)"
+        description: "Release tag (e.g. v0.3.0)"
         required: true
-        default: "v0.2.0"
+        default: "v0.3.0"
 
 permissions:
   contents: write
@@ -38,7 +38,15 @@ jobs:
       - name: Package Release Archives
         shell: pwsh
         run: |
-          ./build-package.ps1 -Version "0.2.0" -OutputDir "dist"
+          $tag = "${{ github.event.inputs.tag_name }}"
+          if (-not $tag -or $tag -eq "") {
+            $tag = $env:GITHUB_REF_NAME
+          }
+          if (-not $tag -or $tag -eq "") {
+            $tag = "v0.3.0"
+          }
+          $version = $tag.TrimStart("v")
+          ./build-package.ps1 -Version $version -OutputDir "dist"
 
       - name: Publish GitHub Release
         shell: pwsh
@@ -50,6 +58,6 @@ jobs:
             $tag = $env:GITHUB_REF_NAME
           }
           if (-not $tag -or $tag -eq "") {
-            $tag = "v0.2.0"
+            $tag = "v0.3.0"
           }
           ./publish-release.ps1 -Tag $tag -DistDir "dist"

@@ -12,6 +12,10 @@ Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "PowerLessToy.AccessHistory.
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "PowerLessToy.NotificationHost", "PowerLessToy.NotificationHost\PowerLessToy.NotificationHost.csproj", "{7A4E81C2-33E1-4D3B-98A1-4E87C218B110}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Community.PowerToys.Run.Plugin.Everything", "Community.PowerToys.Run.Plugin.Everything\Community.PowerToys.Run.Plugin.Everything.csproj", "{B8C4F2A1-7D3E-4F90-9A12-34567890ABCD}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "PowerLessToy.Installer", "PowerLessToy.Installer\PowerLessToy.Installer.csproj", "{D4E5F6A7-8B9C-4D0E-8F1A-2B3C4D5E6F70}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|x64 = Debug|x64
@@ -60,6 +64,22 @@ Global
 		{7A4E81C2-33E1-4D3B-98A1-4E87C218B110}.Debug|ARM64.Build.0 = Debug|ARM64
 		{7A4E81C2-33E1-4D3B-98A1-4E87C218B110}.Release|ARM64.ActiveCfg = Release|ARM64
 		{7A4E81C2-33E1-4D3B-98A1-4E87C218B110}.Release|ARM64.Build.0 = Release|ARM64
+		{B8C4F2A1-7D3E-4F90-9A12-34567890ABCD}.Debug|x64.ActiveCfg = Debug|x64
+		{B8C4F2A1-7D3E-4F90-9A12-34567890ABCD}.Debug|x64.Build.0 = Debug|x64
+		{B8C4F2A1-7D3E-4F90-9A12-34567890ABCD}.Release|x64.ActiveCfg = Release|x64
+		{B8C4F2A1-7D3E-4F90-9A12-34567890ABCD}.Release|x64.Build.0 = Release|x64
+		{B8C4F2A1-7D3E-4F90-9A12-34567890ABCD}.Debug|ARM64.ActiveCfg = Debug|ARM64
+		{B8C4F2A1-7D3E-4F90-9A12-34567890ABCD}.Debug|ARM64.Build.0 = Debug|ARM64
+		{B8C4F2A1-7D3E-4F90-9A12-34567890ABCD}.Release|ARM64.ActiveCfg = Release|ARM64
+		{B8C4F2A1-7D3E-4F90-9A12-34567890ABCD}.Release|ARM64.Build.0 = Release|ARM64
+		{D4E5F6A7-8B9C-4D0E-8F1A-2B3C4D5E6F70}.Debug|x64.ActiveCfg = Debug|x64
+		{D4E5F6A7-8B9C-4D0E-8F1A-2B3C4D5E6F70}.Debug|x64.Build.0 = Debug|x64
+		{D4E5F6A7-8B9C-4D0E-8F1A-2B3C4D5E6F70}.Release|x64.ActiveCfg = Release|x64
+		{D4E5F6A7-8B9C-4D0E-8F1A-2B3C4D5E6F70}.Release|x64.Build.0 = Release|x64
+		{D4E5F6A7-8B9C-4D0E-8F1A-2B3C4D5E6F70}.Debug|ARM64.ActiveCfg = Debug|ARM64
+		{D4E5F6A7-8B9C-4D0E-8F1A-2B3C4D5E6F70}.Debug|ARM64.Build.0 = Debug|ARM64
+		{D4E5F6A7-8B9C-4D0E-8F1A-2B3C4D5E6F70}.Release|ARM64.ActiveCfg = Release|ARM64
+		{D4E5F6A7-8B9C-4D0E-8F1A-2B3C4D5E6F70}.Release|ARM64.Build.0 = Release|ARM64
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE

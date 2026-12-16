@@ -46,6 +46,7 @@ public class Program
             return;
         }
 
+        AccessTracker? tracker = null;
         try
         {
             AccessHistoryLogger.LogInfo("Initializing DatabaseManager in WPF process...");
@@ -53,9 +54,9 @@ public class Program
             AccessHistoryLogger.LogInfo("DatabaseManager successfully created in WPF process.");
 
             AccessHistoryLogger.LogInfo("Starting AccessTracker in WPF process...");
-            var tracker = new AccessTracker(db);
+            tracker = new AccessTracker(db);
             tracker.Start();
-            AccessHistoryLogger.LogInfo("AccessTracker successfully started in WPF process.");
+            AccessHistoryLogger.LogInfo("AccessTracker start sequence completed in WPF process.");
 
             var app = new Application();
             var window = new MainWindow(db);
@@ -95,14 +96,32 @@ public class Program
 
             AccessHistoryLogger.LogInfo("Invoking Application.Run(window)...");
             app.Run(window);
-            AccessHistoryLogger.LogInfo("WPF Application exited cleanly. Stopping tracker...");
-            tracker.Stop();
+            AccessHistoryLogger.LogInfo("WPF Application exited cleanly.");
         }
         catch (Exception ex)
         {
             AccessHistoryLogger.LogError("Fatal unhandled exception in AccessHistory.App Main", ex);
             MessageBox.Show($"AccessHistory encountered an unexpected error:\n\n{ex.Message}\n\nDetailed diagnostic log written to:\n{AccessHistoryLogger.GetCurrentLogFilePath()}",
                 "PowerLessToy AccessHistory Error", MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+        finally
+        {
+            try
+            {
+                tracker?.Stop();
+            }
+            catch { }
+
+            try
+            {
+                if (_mutex != null)
+                {
+                    _mutex.ReleaseMutex();
+                    _mutex.Dispose();
+                    _mutex = null;
+                }
+            }
+            catch { }
         }
     }
 

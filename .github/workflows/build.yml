@@ -27,5 +27,11 @@ jobs:
       - name: Build
         run: dotnet build src/NotifyPositionChanger.sln -c Release -p:Platform=${{ matrix.platform }} --no-restore
 
+      - name: Publish Installer
+        shell: pwsh
+        run: |
+          $rid = if ("${{ matrix.platform }}" -eq "ARM64") { "win-arm64" } else { "win-x64" }
+          dotnet publish src/PowerLessToy.Installer/PowerLessToy.Installer.csproj -c Release -p:Platform=${{ matrix.platform }} -r $rid --no-self-contained -p:PublishSingleFile=true -o "dist/installer-${{ matrix.platform }}"
+
       - name: Test
         run: dotnet test src/PowerLessToy.NotifyPosition.Tests/PowerLessToy.NotifyPosition.Tests.csproj -c Release

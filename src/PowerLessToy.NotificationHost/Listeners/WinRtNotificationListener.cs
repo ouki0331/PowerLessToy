@@ -13,6 +13,7 @@ namespace PowerLessToy.NotifyPosition.Listeners;
 public class WinRtNotificationListener : INotificationSource
 {
     public event Action<NotificationModel>? NotificationReceived;
+    public event Action<UserNotificationListenerAccessStatus>? AccessStatusChanged;
     public string SourceName => "WinRT UserNotificationListener";
     public bool IsRunning { get; private set; }
     public string StatusDetails { get; private set; } = "Not initialized";
@@ -51,6 +52,7 @@ public class WinRtNotificationListener : INotificationSource
             _listener = UserNotificationListener.Current;
             AccessStatus = _listener.GetAccessStatus();
             NotifyPositionLogger.Info($"Current UserNotificationListener AccessStatus: {AccessStatus}", nameof(WinRtNotificationListener));
+            AccessStatusChanged?.Invoke(AccessStatus);
 
             if (AccessStatus != UserNotificationListenerAccessStatus.Allowed)
             {
@@ -73,6 +75,8 @@ public class WinRtNotificationListener : INotificationSource
                             StatusDetails = $"Permission {requested}. Please allow notification access in Windows Settings (Privacy & security -> Notifications).";
                             NotifyPositionLogger.Warn(StatusDetails, null, nameof(WinRtNotificationListener));
                         }
+
+                        AccessStatusChanged?.Invoke(requested);
                     }
                     catch (Exception reqEx)
                     {

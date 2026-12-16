@@ -1,6 +1,10 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.ComTypes;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -8,13 +12,63 @@ namespace PowerLessToy.AccessHistory.App;
 
 public class AccessTracker
 {
+    private const string GlobalTrackerMutexName = @"Global\PowerLessToy.AccessHistory.TrackerLock";
+    private const string LocalTrackerMutexName = @"PowerLessToy.AccessHistory.TrackerLock";
+    private const int PollingIntervalMs = 1000;
+    private const int BootstrapMaxItems = 500;
+
     private readonly DatabaseManager _db;
+    private readonly object _stateLock = new();
     private CancellationTokenSource? _cts;
     private FileSystemWatcher? _recentWatcher;
+    private Thread? _pollingThread;
+    private Thread? _mutexOwnerThread;
+    private ManualResetEventSlim? _mutexReleaseEvent;
+    private bool _ownsCollectorLock;
 
     // 処理済みのウィンドウハンドルとパスを記録し、重複記録を避ける
     private readonly Dictionary<long, string> _lastWindowPaths = new();
     private long _lastHeartbeatTick;
+
+    #region Native Win32 IShellLinkW Interop
+    private const uint SLGP_RAWPATH = 0x00000004;
+    private const int STGM_READ = 0;
+
+    [ComImport]
+    [Guid("00021401-0000-0000-C000-000000000046")]
+    private class ShellLink
+    {
+    }
+
+    [ComImport]
+    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    [Guid("000214F9-0000-0000-C000-000000000046")]
+    private interface IShellLinkW
+    {
+        void GetPath([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszFile, int cchMaxPath, IntPtr pfd, uint fFlags);
+        void GetIDList(out IntPtr ppidl);
+        void SetIDList(IntPtr pidl);
+        void GetDescription([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszName, int cchMaxName);
+        void SetDescription([MarshalAs(UnmanagedType.LPWStr)] string pszName);
+        void GetWorkingDirectory([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszDir, int cchMaxPath);
+        void SetWorkingDirectory([MarshalAs(UnmanagedType.LPWStr)] string pszDir);
+        void GetArguments([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszArgs, int cchMaxPath);
+        void SetArguments([MarshalAs(UnmanagedType.LPWStr)] string pszArgs);
+        void GetHotkey(out short pwHotkey);
+        void SetHotkey(short wHotkey);
+        void GetShowCmd(out int piShowCmd);
+        void SetShowCmd(int iShowCmd);
+        void GetIconLocation([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszIconPath, int cchMaxPath, out int piIcon);
+        void SetIconLocation([MarshalAs(UnmanagedType.LPWStr)] string pszIconPath, int iIcon);
+        void SetRelativePath([MarshalAs(UnmanagedType.LPWStr)] string pszPathRel, uint dwReserved);
+        void Resolve(IntPtr hwnd, uint fFlags);
+        void SetPath([MarshalAs(UnmanagedType.LPWStr)] string pszFile);
+    }
+
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SHGetPathFromIDListW(IntPtr pidl, [Out] StringBuilder pszPath);
+    #endregion
 
     public AccessTracker(DatabaseManager db)
     {
@@ -23,32 +77,74 @@ public class AccessTracker
 
     public void Start()
     {
-        if (_cts != null)
+        lock (_stateLock)
         {
-            AccessHistoryLogger.LogWarn("AccessTracker.Start called, but tracker is already running.");
-            return;
+            if (_cts != null)
+            {
+                AccessHistoryLogger.LogWarn("AccessTracker.Start called, but tracker is already running.");
+                return;
+            }
+
+            if (!TryAcquireCollectorMutex())
+            {
+                AccessHistoryLogger.LogInfo("Another process already holds the AccessHistory collector lock. Skipping background collector startup in this process.");
+                return;
+            }
+
+            AccessHistoryLogger.LogInfo("Starting AccessTracker (Explorer polling, Recent bootstrap & Recent files watcher)...");
+            _cts = new CancellationTokenSource();
+
+            StartExplorerPolling(_cts.Token);
+            StartRecentFilesWatcher();
+            StartRecentBootstrap(_cts.Token);
         }
-
-        AccessHistoryLogger.LogInfo("Starting AccessTracker (Explorer polling & Recent files watcher)...");
-        _cts = new CancellationTokenSource();
-
-        StartExplorerPolling(_cts.Token);
-        StartRecentFilesWatcher();
     }
 
     public void Stop()
     {
-        AccessHistoryLogger.LogInfo("Stopping AccessTracker...");
-        _cts?.Cancel();
-        _cts = null;
+        CancellationTokenSource? ctsToCancel;
+        FileSystemWatcher? watcherToDispose;
+        Thread? pollingThread;
+        Thread? mutexThread;
+        ManualResetEventSlim? releaseEvent;
+
+        lock (_stateLock)
+        {
+            ctsToCancel = _cts;
+            _cts = null;
+
+            watcherToDispose = _recentWatcher;
+            _recentWatcher = null;
+
+            pollingThread = _pollingThread;
+            _pollingThread = null;
+
+            mutexThread = _mutexOwnerThread;
+            _mutexOwnerThread = null;
+
+            releaseEvent = _mutexReleaseEvent;
+            _mutexReleaseEvent = null;
+        }
+
+        if (ctsToCancel != null)
+        {
+            AccessHistoryLogger.LogInfo("Stopping AccessTracker...");
+            try
+            {
+                ctsToCancel.Cancel();
+            }
+            catch (Exception ex)
+            {
+                AccessHistoryLogger.LogWarn("Error cancelling AccessTracker CancellationTokenSource", ex);
+            }
+        }
 
         try
         {
-            if (_recentWatcher != null)
+            if (watcherToDispose != null)
             {
-                _recentWatcher.EnableRaisingEvents = false;
-                _recentWatcher.Dispose();
-                _recentWatcher = null;
+                watcherToDispose.EnableRaisingEvents = false;
+                watcherToDispose.Dispose();
                 AccessHistoryLogger.LogInfo("Recent files FileSystemWatcher disposed.");
             }
         }
@@ -57,27 +153,268 @@ public class AccessTracker
             AccessHistoryLogger.LogError("Error while disposing Recent files watcher", ex);
         }
 
+        if (pollingThread != null && pollingThread.IsAlive)
+        {
+            try
+            {
+                pollingThread.Join(1500);
+            }
+            catch { }
+        }
+
+        ctsToCancel?.Dispose();
+
+        if (releaseEvent != null)
+        {
+            try
+            {
+                releaseEvent.Set();
+                mutexThread?.Join(1500);
+            }
+            catch (Exception ex)
+            {
+                AccessHistoryLogger.LogWarn("Error waiting for tracker mutex release", ex);
+            }
+            finally
+            {
+                releaseEvent.Dispose();
+                _ownsCollectorLock = false;
+            }
+        }
+
         AccessHistoryLogger.LogInfo("AccessTracker stopped.");
+    }
+
+    /// <summary>
+    /// Acquires the single-collector named Mutex on a dedicated owner thread so
+    /// WaitOne and ReleaseMutex are guaranteed to execute on the same OS thread.
+    /// </summary>
+    private bool TryAcquireCollectorMutex()
+    {
+        var acquiredReady = new ManualResetEventSlim(false);
+        var releaseEvent = new ManualResetEventSlim(false);
+        bool acquired = false;
+
+        var ownerThread = new Thread(() =>
+        {
+            Mutex? mutex = null;
+            bool hasHandle = false;
+            try
+            {
+                try
+                {
+                    mutex = new Mutex(false, GlobalTrackerMutexName);
+                }
+                catch (UnauthorizedAccessException)
+                {
+                    AccessHistoryLogger.LogWarn($"Access denied creating '{GlobalTrackerMutexName}', falling back to '{LocalTrackerMutexName}'.");
+                    mutex = new Mutex(false, LocalTrackerMutexName);
+                }
+                catch (Exception ex)
+                {
+                    AccessHistoryLogger.LogWarn($"Failed creating '{GlobalTrackerMutexName}': {ex.Message}. Falling back to '{LocalTrackerMutexName}'.");
+                    mutex = new Mutex(false, LocalTrackerMutexName);
+                }
+
+                try
+                {
+                    hasHandle = mutex.WaitOne(0, false);
+                }
+                catch (AbandonedMutexException)
+                {
+                    AccessHistoryLogger.LogWarn("Acquired abandoned AccessHistory collector Mutex from a previously terminated process.");
+                    hasHandle = true;
+                }
+
+                acquired = hasHandle;
+                acquiredReady.Set();
+
+                if (hasHandle)
+                {
+                    AccessHistoryLogger.LogInfo("Acquired AccessHistory single-collector Mutex lock.");
+                    releaseEvent.Wait();
+                }
+            }
+            catch (Exception ex)
+            {
+                AccessHistoryLogger.LogError("Exception in collector Mutex owner thread", ex);
+                acquired = false;
+                acquiredReady.Set();
+            }
+            finally
+            {
+                if (hasHandle && mutex != null)
+                {
+                    try
+                    {
+                        mutex.ReleaseMutex();
+                        AccessHistoryLogger.LogInfo("Released AccessHistory single-collector Mutex lock.");
+                    }
+                    catch (Exception ex)
+                    {
+                        AccessHistoryLogger.LogWarn("Failed releasing collector Mutex", ex);
+                    }
+                }
+
+                try
+                {
+                    mutex?.Dispose();
+                }
+                catch { }
+            }
+        });
+
+        ownerThread.IsBackground = true;
+        ownerThread.Name = "AccessHistory-CollectorMutexOwner";
+        ownerThread.Start();
+
+        acquiredReady.Wait(3000);
+        acquiredReady.Dispose();
+
+        if (acquired)
+        {
+            _mutexOwnerThread = ownerThread;
+            _mutexReleaseEvent = releaseEvent;
+            _ownsCollectorLock = true;
+            return true;
+        }
+
+        releaseEvent.Set();
+        releaseEvent.Dispose();
+        return false;
+    }
+
+    public static string? NormalizePath(string? rawPath)
+    {
+        if (string.IsNullOrWhiteSpace(rawPath))
+        {
+            return null;
+        }
+
+        string candidate = rawPath.Trim();
+
+        // Decode file:// or file:/// URLs (Explorer LocationURL fallback)
+        if (candidate.StartsWith("file:", StringComparison.OrdinalIgnoreCase))
+        {
+            candidate = DecodeFileUrl(candidate) ?? string.Empty;
+        }
+
+        candidate = candidate.Trim().Trim('"');
+        if (string.IsNullOrWhiteSpace(candidate))
+        {
+            return null;
+        }
+
+        // Ignore shell namespace / virtual CLSID paths (e.g. ::{20D04FE0-...})
+        if (candidate.StartsWith("::", StringComparison.Ordinal))
+        {
+            return null;
+        }
+
+        candidate = candidate.Replace('/', '\\');
+
+        // Must contain a path separator to avoid non-filesystem shell names like "Home" or "Desktop"
+        if (!candidate.Contains('\\'))
+        {
+            return null;
+        }
+
+        // Collapse duplicate backslashes after the leading UNC prefix if any
+        if (candidate.StartsWith(@"\\", StringComparison.Ordinal))
+        {
+            string rest = candidate.Substring(2);
+            while (rest.Contains(@"\\", StringComparison.Ordinal))
+            {
+                rest = rest.Replace(@"\\", @"\", StringComparison.Ordinal);
+            }
+            candidate = @"\\" + rest;
+        }
+        else
+        {
+            while (candidate.Contains(@"\\", StringComparison.Ordinal))
+            {
+                candidate = candidate.Replace(@"\\", @"\", StringComparison.Ordinal);
+            }
+        }
+
+        // Trim trailing backslashes except for drive roots like "C:\"
+        if (candidate.Length == 3 && char.IsLetter(candidate[0]) && candidate[1] == ':' && candidate[2] == '\\')
+        {
+            return candidate;
+        }
+
+        candidate = candidate.TrimEnd('\\');
+        if (candidate.Length == 2 && char.IsLetter(candidate[0]) && candidate[1] == ':')
+        {
+            return candidate + @"\";
+        }
+
+        if (string.IsNullOrWhiteSpace(candidate) || candidate == @"\\")
+        {
+            return null;
+        }
+
+        return candidate;
+    }
+
+    private static string? DecodeFileUrl(string url)
+    {
+        try
+        {
+            if (Uri.TryCreate(url, UriKind.Absolute, out Uri? uri) && uri.IsFile)
+            {
+                string local = uri.LocalPath;
+                if (!string.IsNullOrWhiteSpace(local))
+                {
+                    return local;
+                }
+            }
+        }
+        catch { }
+
+        // Manual fallback for non-standard file:/// or file://wsl.localhost/... URLs
+        string trimmed = url;
+        if (trimmed.StartsWith("file:///", StringComparison.OrdinalIgnoreCase))
+        {
+            trimmed = trimmed.Substring(8);
+            if (trimmed.StartsWith(@"\\", StringComparison.Ordinal) || trimmed.StartsWith("//", StringComparison.Ordinal))
+            {
+                return Uri.UnescapeDataString(trimmed);
+            }
+            return Uri.UnescapeDataString(trimmed);
+        }
+
+        if (trimmed.StartsWith("file://", StringComparison.OrdinalIgnoreCase))
+        {
+            trimmed = @"\\" + trimmed.Substring(7);
+            return Uri.UnescapeDataString(trimmed);
+        }
+
+        return null;
     }
 
     public SourceType DetermineSourceType(string path)
     {
         if (string.IsNullOrEmpty(path)) return SourceType.Local;
 
-        if (path.StartsWith(@"\\wsl$\", StringComparison.OrdinalIgnoreCase) || 
-            path.StartsWith(@"\\wsl.localhost\", StringComparison.OrdinalIgnoreCase))
+        string normalized = path.Replace('/', '\\');
+
+        if (normalized.Equals(@"\\wsl$", StringComparison.OrdinalIgnoreCase) ||
+            normalized.Equals(@"\\wsl.localhost", StringComparison.OrdinalIgnoreCase) ||
+            normalized.StartsWith(@"\\wsl$\", StringComparison.OrdinalIgnoreCase) ||
+            normalized.StartsWith(@"\\wsl.localhost\", StringComparison.OrdinalIgnoreCase))
         {
             return SourceType.WSL;
         }
-        if (path.StartsWith(@"\\"))
+        if (normalized.StartsWith(@"\\", StringComparison.Ordinal))
         {
             return SourceType.SMB;
         }
-        if (path.Length >= 2 && path[1] == ':')
+        if (normalized.Length >= 2 && normalized[1] == ':')
         {
             try
             {
-                var drive = new DriveInfo(path.Substring(0, 2));
+                var drive = new DriveInfo(normalized.Substring(0, 2));
                 if (drive.DriveType == DriveType.Network)
                 {
                     return SourceType.SMB;
@@ -91,25 +428,209 @@ public class AccessTracker
         return SourceType.Local;
     }
 
+    private static string ExtractDisplayName(string normalizedPath)
+    {
+        string name = Path.GetFileName(normalizedPath.TrimEnd('\\'));
+        return string.IsNullOrEmpty(name) ? normalizedPath : name;
+    }
+
+    private static void ReleaseComObjectSafe(object? comObj)
+    {
+        if (comObj != null && Marshal.IsComObject(comObj))
+        {
+            try
+            {
+                Marshal.ReleaseComObject(comObj);
+            }
+            catch { }
+        }
+    }
+
+    /// <summary>
+    /// Resolves a Windows .lnk shortcut target using native IShellLinkW + IPersistFile
+    /// on an STA thread (with GetIDList + SHGetPathFromIDListW fallback).
+    /// </summary>
+    private static string? ResolveShortcutTarget(string lnkPath)
+    {
+        if (Thread.CurrentThread.GetApartmentState() == ApartmentState.STA)
+        {
+            return ResolveShortcutTargetOnCurrentStaThread(lnkPath);
+        }
+
+        string? resolved = null;
+        var staThread = new Thread(() =>
+        {
+            resolved = ResolveShortcutTargetOnCurrentStaThread(lnkPath);
+        });
+        staThread.SetApartmentState(ApartmentState.STA);
+        staThread.IsBackground = true;
+        staThread.Start();
+        staThread.Join(3000);
+        return resolved;
+    }
+
+    private static string? ResolveShortcutTargetOnCurrentStaThread(string lnkPath)
+    {
+        object? linkObj = null;
+        try
+        {
+            linkObj = new ShellLink();
+            var persistFile = (IPersistFile)linkObj;
+            persistFile.Load(lnkPath, STGM_READ);
+
+            var shellLink = (IShellLinkW)linkObj;
+            var pathBuilder = new StringBuilder(1024);
+
+            shellLink.GetPath(pathBuilder, pathBuilder.Capacity, IntPtr.Zero, 0);
+            string target = pathBuilder.ToString();
+
+            if (string.IsNullOrWhiteSpace(target))
+            {
+                pathBuilder.Clear();
+                shellLink.GetPath(pathBuilder, pathBuilder.Capacity, IntPtr.Zero, SLGP_RAWPATH);
+                target = pathBuilder.ToString();
+            }
+
+            if (string.IsNullOrWhiteSpace(target))
+            {
+                IntPtr pidl = IntPtr.Zero;
+                try
+                {
+                    shellLink.GetIDList(out pidl);
+                    if (pidl != IntPtr.Zero)
+                    {
+                        var pidlPath = new StringBuilder(1024);
+                        if (SHGetPathFromIDListW(pidl, pidlPath))
+                        {
+                            target = pidlPath.ToString();
+                        }
+                    }
+                }
+                finally
+                {
+                    if (pidl != IntPtr.Zero)
+                    {
+                        Marshal.FreeCoTaskMem(pidl);
+                    }
+                }
+            }
+
+            return NormalizePath(target);
+        }
+        catch (Exception ex)
+        {
+            AccessHistoryLogger.LogDebug($"IShellLinkW resolution failed for '{lnkPath}': {ex.Message}");
+            return null;
+        }
+        finally
+        {
+            ReleaseComObjectSafe(linkObj);
+        }
+    }
+
+    private void StartRecentBootstrap(CancellationToken token)
+    {
+        var thread = new Thread(() =>
+        {
+            try
+            {
+                string recentPath = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                    @"Microsoft\Windows\Recent");
+
+                if (!Directory.Exists(recentPath))
+                {
+                    AccessHistoryLogger.LogWarn($"Recent directory does not exist for bootstrap: '{recentPath}'");
+                    return;
+                }
+
+                AccessHistoryLogger.LogInfo($"Starting Recent folder bootstrap import (up to {BootstrapMaxItems} items) from '{recentPath}'...");
+
+                var lnkFiles = new DirectoryInfo(recentPath)
+                    .EnumerateFiles("*.lnk", new EnumerationOptions
+                    {
+                        RecurseSubdirectories = false,
+                        IgnoreInaccessible = true
+                    })
+                    .OrderByDescending(f => f.LastWriteTimeUtc)
+                    .Take(BootstrapMaxItems)
+                    .ToList();
+
+                int imported = 0;
+                int skipped = 0;
+
+                foreach (var lnkFile in lnkFiles)
+                {
+                    if (token.IsCancellationRequested) break;
+
+                    try
+                    {
+                        string? targetPath = ResolveShortcutTargetOnCurrentStaThread(lnkFile.FullName);
+                        if (string.IsNullOrEmpty(targetPath))
+                        {
+                            skipped++;
+                            continue;
+                        }
+
+                        SourceType srcType = DetermineSourceType(targetPath);
+
+                        // For Local paths verify existence; allow SMB/WSL paths as recorded by Windows Recent
+                        // so offline/suspended shares or distros are preserved without network timeout delays.
+                        if (srcType == SourceType.Local && !File.Exists(targetPath) && !Directory.Exists(targetPath))
+                        {
+                            skipped++;
+                            continue;
+                        }
+
+                        string fileName = ExtractDisplayName(targetPath);
+                        if (_db.RecordAccessIfNotExists(targetPath, fileName, srcType, lnkFile.LastWriteTimeUtc))
+                        {
+                            imported++;
+                        }
+                    }
+                    catch (Exception itemEx)
+                    {
+                        AccessHistoryLogger.LogDebug($"Bootstrap skipped '{lnkFile.FullName}': {itemEx.Message}");
+                        skipped++;
+                    }
+                }
+
+                AccessHistoryLogger.LogInfo($"Recent folder bootstrap completed: Scanned={lnkFiles.Count}, ImportedNew={imported}, Skipped={skipped}.");
+            }
+            catch (Exception ex)
+            {
+                AccessHistoryLogger.LogError("Unexpected error during Recent folder bootstrap", ex);
+            }
+        });
+
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.IsBackground = true;
+        thread.Name = "AccessHistory-RecentBootstrap";
+        thread.Start();
+    }
+
     private void StartExplorerPolling(CancellationToken token)
     {
         var thread = new Thread(() =>
         {
-            AccessHistoryLogger.LogInfo($"Explorer polling thread started. TID={Environment.CurrentManagedThreadId}, ApartmentState={Thread.CurrentThread.GetApartmentState()}");
+            AccessHistoryLogger.LogInfo($"Explorer polling thread started. TID={Environment.CurrentManagedThreadId}, ApartmentState={Thread.CurrentThread.GetApartmentState()}, IntervalMs={PollingIntervalMs}");
             _lastHeartbeatTick = Environment.TickCount64;
+
+            Type? shellAppType = Type.GetTypeFromProgID("Shell.Application");
+            if (shellAppType == null)
+            {
+                AccessHistoryLogger.LogError("Type.GetTypeFromProgID('Shell.Application') returned null. Shell COM is unavailable.");
+            }
 
             while (!token.IsCancellationRequested)
             {
+                object? shellObj = null;
+                object? windowsObj = null;
+
                 try
                 {
-                    Type? shellAppType = Type.GetTypeFromProgID("Shell.Application");
-                    if (shellAppType == null)
+                    if (shellAppType != null)
                     {
-                        AccessHistoryLogger.LogError("Type.GetTypeFromProgID('Shell.Application') returned null. Shell COM is unavailable.");
-                    }
-                    else
-                    {
-                        object? shellObj = null;
                         try
                         {
                             shellObj = Activator.CreateInstance(shellAppType);
@@ -122,18 +643,18 @@ public class AccessTracker
                         if (shellObj != null)
                         {
                             dynamic shell = shellObj;
-                            dynamic? windows = null;
                             try
                             {
-                                windows = shell.Windows();
+                                windowsObj = shell.Windows();
                             }
                             catch (Exception ex)
                             {
                                 AccessHistoryLogger.LogError("Failed to call shell.Windows() on Shell.Application", ex);
                             }
 
-                            if (windows != null)
+                            if (windowsObj != null)
                             {
+                                dynamic windows = windowsObj;
                                 int count = 0;
                                 try
                                 {
@@ -148,12 +669,18 @@ public class AccessTracker
 
                                 for (int i = 0; i < count; i++)
                                 {
+                                    if (token.IsCancellationRequested) break;
+
+                                    object? windowObj = null;
+                                    object? documentObj = null;
+                                    object? folderObj = null;
+                                    object? selfObj = null;
+
                                     try
                                     {
-                                        dynamic? window = null;
                                         try
                                         {
-                                            window = windows.Item(i);
+                                            windowObj = windows.Item(i);
                                         }
                                         catch (Exception ex)
                                         {
@@ -161,7 +688,8 @@ public class AccessTracker
                                             continue;
                                         }
 
-                                        if (window == null) continue;
+                                        if (windowObj == null) continue;
+                                        dynamic window = windowObj;
 
                                         long hwnd = 0;
                                         try { hwnd = Convert.ToInt64(window.HWND); } catch { hwnd = i; }
@@ -173,71 +701,63 @@ public class AccessTracker
                                         // ファイルエクスプローラーのみ処理 (Internet Explorer 等は除外)
                                         if (name.Contains("Internet Explorer", StringComparison.OrdinalIgnoreCase)) continue;
 
-                                        dynamic? document = null;
+                                        string? rawPath = null;
+
                                         try
                                         {
-                                            document = window.Document;
-                                        }
-                                        catch (Exception ex)
-                                        {
-                                            AccessHistoryLogger.LogDebug($"Could not read Document for Explorer window HWND={hwnd} ('{name}'): {ex.Message}");
-                                            continue;
-                                        }
-
-                                        if (document == null) continue;
-
-                                        dynamic? folder = null;
-                                        try
-                                        {
-                                            folder = document.Folder;
-                                        }
-                                        catch (Exception ex)
-                                        {
-                                            AccessHistoryLogger.LogDebug($"Could not read Folder from Document for window HWND={hwnd} ('{name}'): {ex.Message}");
-                                            continue;
-                                        }
-
-                                        if (folder == null) continue;
-
-                                        dynamic? self = null;
-                                        try
-                                        {
-                                            self = folder.Self;
-                                        }
-                                        catch (Exception ex)
-                                        {
-                                            AccessHistoryLogger.LogDebug($"Could not read Self from Folder for window HWND={hwnd} ('{name}'): {ex.Message}");
-                                            continue;
-                                        }
-
-                                        if (self == null) continue;
-
-                                        string? path = null;
-                                        try
-                                        {
-                                            path = Convert.ToString(self.Path);
-                                        }
-                                        catch (Exception ex)
-                                        {
-                                            AccessHistoryLogger.LogWarn($"Failed to read Path from folder.Self for window HWND={hwnd} ('{name}')", ex);
-                                            continue;
-                                        }
-
-                                        if (!string.IsNullOrEmpty(path) && (path.Contains('\\') || path.Contains('/')))
-                                        {
-                                            if (!_lastWindowPaths.TryGetValue(hwnd, out string? lastPath) || lastPath != path)
+                                            documentObj = window.Document;
+                                            if (documentObj != null)
                                             {
-                                                _lastWindowPaths[hwnd] = path;
-                                                string folderName = Path.GetFileName(path);
-                                                if (string.IsNullOrEmpty(folderName)) folderName = path;
+                                                dynamic document = documentObj;
+                                                folderObj = document.Folder;
+                                                if (folderObj != null)
+                                                {
+                                                    dynamic folder = folderObj;
+                                                    selfObj = folder.Self;
+                                                    if (selfObj != null)
+                                                    {
+                                                        dynamic self = selfObj;
+                                                        rawPath = Convert.ToString(self.Path);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        catch (Exception ex)
+                                        {
+                                            AccessHistoryLogger.LogDebug($"Could not read Folder.Self.Path for Explorer window HWND={hwnd} ('{name}'): {ex.Message}");
+                                        }
 
-                                                SourceType srcType = DetermineSourceType(path);
-                                                AccessHistoryLogger.LogInfo($"[Explorer Navigation Detected] HWND={hwnd}, Name='{name}', Path='{path}', FolderName='{folderName}', Classified={srcType}");
+                                        string? normalizedPath = NormalizePath(rawPath);
 
-                                                bool success = _db.RecordAccess(path, folderName, srcType);
+                                        // Fallback to window.LocationURL (handles file:///, file://wsl.localhost/..., SMB shares)
+                                        if (string.IsNullOrEmpty(normalizedPath))
+                                        {
+                                            try
+                                            {
+                                                string? locationUrl = Convert.ToString(window.LocationURL);
+                                                normalizedPath = NormalizePath(locationUrl);
+                                            }
+                                            catch (Exception locEx)
+                                            {
+                                                AccessHistoryLogger.LogDebug($"Could not read LocationURL for HWND={hwnd}: {locEx.Message}");
+                                            }
+                                        }
+
+                                        if (!string.IsNullOrEmpty(normalizedPath))
+                                        {
+                                            if (!_lastWindowPaths.TryGetValue(hwnd, out string? lastPath) ||
+                                                !string.Equals(lastPath, normalizedPath, StringComparison.OrdinalIgnoreCase))
+                                            {
+                                                _lastWindowPaths[hwnd] = normalizedPath;
+                                                string folderName = ExtractDisplayName(normalizedPath);
+
+                                                SourceType srcType = DetermineSourceType(normalizedPath);
+                                                AccessHistoryLogger.LogInfo($"[Explorer Navigation Detected] HWND={hwnd}, Name='{name}', Path='{normalizedPath}', FolderName='{folderName}', Classified={srcType}");
+
+                                                bool success = _db.RecordAccess(normalizedPath, folderName, srcType);
                                                 if (!success)
                                                 {
-                                                    AccessHistoryLogger.LogWarn($"RecordAccess returned false for HWND={hwnd}, Path='{path}'");
+                                                    AccessHistoryLogger.LogWarn($"RecordAccess returned false for HWND={hwnd}, Path='{normalizedPath}'");
                                                 }
                                             }
                                         }
@@ -245,6 +765,13 @@ public class AccessTracker
                                     catch (Exception ex)
                                     {
                                         AccessHistoryLogger.LogWarn($"Unexpected error processing window item index {i}", ex);
+                                    }
+                                    finally
+                                    {
+                                        ReleaseComObjectSafe(selfObj);
+                                        ReleaseComObjectSafe(folderObj);
+                                        ReleaseComObjectSafe(documentObj);
+                                        ReleaseComObjectSafe(windowObj);
                                     }
                                 }
 
@@ -269,7 +796,7 @@ public class AccessTracker
                                 if (nowTick - _lastHeartbeatTick >= 30000)
                                 {
                                     _lastHeartbeatTick = nowTick;
-                                    AccessHistoryLogger.LogInfo($"[ExplorerPollSummary] Polling healthy. Active Explorer windows: {count}, Tracked unique windows: {_lastWindowPaths.Count}.");
+                                    AccessHistoryLogger.LogInfo($"[ExplorerPollSummary] Polling healthy (ownsLock={_ownsCollectorLock}). Active Explorer windows: {count}, Tracked unique windows: {_lastWindowPaths.Count}.");
                                 }
                             }
                         }
@@ -279,8 +806,16 @@ public class AccessTracker
                 {
                     AccessHistoryLogger.LogError("Unexpected top-level exception in Explorer polling loop", ex);
                 }
+                finally
+                {
+                    ReleaseComObjectSafe(windowsObj);
+                    ReleaseComObjectSafe(shellObj);
+                }
 
-                Thread.Sleep(2000); // Poll every 2 seconds
+                if (token.WaitHandle.WaitOne(PollingIntervalMs))
+                {
+                    break;
+                }
             }
 
             AccessHistoryLogger.LogInfo("Explorer polling thread loop terminated.");
@@ -288,6 +823,8 @@ public class AccessTracker
 
         thread.SetApartmentState(ApartmentState.STA);
         thread.IsBackground = true;
+        thread.Name = "AccessHistory-ExplorerPoller";
+        _pollingThread = thread;
         thread.Start();
     }
 
@@ -342,74 +879,19 @@ public class AccessTracker
                     return;
                 }
 
-                Type? wscriptType = Type.GetTypeFromProgID("WScript.Shell");
-                if (wscriptType == null)
-                {
-                    AccessHistoryLogger.LogError("Type.GetTypeFromProgID('WScript.Shell') returned null. Shortcut parsing unavailable.");
-                    return;
-                }
-
-                object? wscriptObj = null;
-                try
-                {
-                    wscriptObj = Activator.CreateInstance(wscriptType);
-                }
-                catch (Exception ex)
-                {
-                    AccessHistoryLogger.LogError("Failed to create 'WScript.Shell' COM instance via Activator.CreateInstance", ex);
-                    return;
-                }
-
-                if (wscriptObj == null)
-                {
-                    AccessHistoryLogger.LogError("'WScript.Shell' instance is null.");
-                    return;
-                }
-
-                dynamic wscript = wscriptObj;
-                dynamic? shortcut = null;
-                try
-                {
-                    shortcut = wscript.CreateShortcut(e.FullPath);
-                }
-                catch (Exception ex)
-                {
-                    AccessHistoryLogger.LogWarn($"Failed to execute wscript.CreateShortcut for '{e.FullPath}'", ex);
-                    return;
-                }
-
-                if (shortcut == null)
-                {
-                    AccessHistoryLogger.LogWarn($"wscript.CreateShortcut returned null for '{e.FullPath}'");
-                    return;
-                }
-
-                string? targetPath = null;
-                try
-                {
-                    targetPath = Convert.ToString(shortcut.TargetPath);
-                }
-                catch (Exception ex)
-                {
-                    AccessHistoryLogger.LogWarn($"Failed to read TargetPath from shortcut '{e.FullPath}'", ex);
-                    return;
-                }
-
+                string? targetPath = ResolveShortcutTarget(e.FullPath);
                 if (string.IsNullOrWhiteSpace(targetPath))
                 {
-                    AccessHistoryLogger.LogDebug($"Shortcut '{e.FullPath}' has empty TargetPath.");
+                    AccessHistoryLogger.LogDebug($"Shortcut '{e.FullPath}' has empty or non-filesystem TargetPath.");
                     return;
                 }
 
-                bool fileExists = File.Exists(targetPath);
-                bool dirExists = Directory.Exists(targetPath);
+                SourceType srcType = DetermineSourceType(targetPath);
+                bool exists = srcType != SourceType.Local || File.Exists(targetPath) || Directory.Exists(targetPath);
 
-                if (fileExists || dirExists)
+                if (exists)
                 {
-                    string fileName = Path.GetFileName(targetPath);
-                    if (string.IsNullOrEmpty(fileName)) fileName = targetPath;
-
-                    SourceType srcType = DetermineSourceType(targetPath);
+                    string fileName = ExtractDisplayName(targetPath);
                     AccessHistoryLogger.LogInfo($"[Recent Shortcut Resolved] Lnk='{e.FullPath}', TargetPath='{targetPath}', FileName='{fileName}', Classified={srcType}");
 
                     bool success = _db.RecordAccess(targetPath, fileName, srcType);
@@ -420,7 +902,7 @@ public class AccessTracker
                 }
                 else
                 {
-                    AccessHistoryLogger.LogWarn($"Recent shortcut target does not exist or inaccessible on disk: '{targetPath}' (from '{e.FullPath}')");
+                    AccessHistoryLogger.LogWarn($"Recent shortcut target does not exist on disk: '{targetPath}' (from '{e.FullPath}')");
                 }
             }
             catch (Exception ex)

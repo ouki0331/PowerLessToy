@@ -84,7 +84,7 @@ public static class AcrylicHelper
 
             if (enableAcrylic)
             {
-                ApplyAcrylicBackdrop(hWnd);
+                ApplyAcrylicBackdrop(hWnd, window.AllowsTransparency);
             }
         }
         catch (Exception ex)
@@ -93,22 +93,26 @@ public static class AcrylicHelper
         }
     }
 
-    private static void ApplyAcrylicBackdrop(IntPtr hWnd)
+    private static void ApplyAcrylicBackdrop(IntPtr hWnd, bool allowsTransparency)
     {
-        // Try Windows 11 22H2+ DWMWA_SYSTEMBACKDROP_TYPE
-        try
+        // DWMWA_SYSTEMBACKDROP_TYPE conflicts with layered WPF windows (AllowsTransparency=True).
+        // Only try DWMWA_SYSTEMBACKDROP_TYPE when AllowsTransparency is false; otherwise go straight to SetWindowCompositionAttribute.
+        if (!allowsTransparency)
         {
-            int backdrop = DWMSBT_TRANSIENTWINDOW;
-            int hr = DwmSetWindowAttribute(hWnd, DWMWA_SYSTEMBACKDROP_TYPE, ref backdrop, sizeof(int));
-            if (hr == 0)
+            try
             {
-                NotifyPositionLogger.Debug($"Applied DWMWA_SYSTEMBACKDROP_TYPE (Acrylic) to HWND 0x{hWnd.ToInt64():X8}", nameof(AcrylicHelper));
-                return;
+                int backdrop = DWMSBT_TRANSIENTWINDOW;
+                int hr = DwmSetWindowAttribute(hWnd, DWMWA_SYSTEMBACKDROP_TYPE, ref backdrop, sizeof(int));
+                if (hr == 0)
+                {
+                    NotifyPositionLogger.Debug($"Applied DWMWA_SYSTEMBACKDROP_TYPE (Acrylic) to HWND 0x{hWnd.ToInt64():X8}", nameof(AcrylicHelper));
+                    return;
+                }
             }
+            catch { }
         }
-        catch { }
 
-        // Fallback: SetWindowCompositionAttribute (AccentPolicy)
+        // SetWindowCompositionAttribute (AccentPolicy) for layered/transparent windows or fallback
         try
         {
             var policy = new AccentPolicy

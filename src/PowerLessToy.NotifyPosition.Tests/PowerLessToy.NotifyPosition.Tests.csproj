@@ -1,7 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <TargetFramework>net8.0</TargetFramework>
+    <TargetFramework>net10.0</TargetFramework>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <IsPackable>false</IsPackable>
@@ -19,6 +19,7 @@
     <Compile Include="..\PowerLessToy.NotificationHost\Core\SettingsManager.cs" Link="Core\SettingsManager.cs" />
     <Compile Include="..\PowerLessToy.NotificationHost\Core\NotificationModel.cs" Link="Core\NotificationModel.cs" />
     <Compile Include="..\PowerLessToy.NotificationHost\Core\IpcConstants.cs" Link="Core\IpcConstants.cs" />
+    <Compile Include="..\PowerLessToy.NotificationHost\Core\LayoutMath.cs" Link="Core\LayoutMath.cs" />
   </ItemGroup>
 
 </Project>

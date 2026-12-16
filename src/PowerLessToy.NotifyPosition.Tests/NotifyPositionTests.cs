@@ -133,7 +133,7 @@ public class NotifyPositionTests
     }
 
     [TestMethod]
-    public void TestAggregation_ThresholdTrigger()
+    public void TestAggregation_ThresholdTriggerAndTitlePreservation()
     {
         var timestamps = new List<DateTime>();
         var now = DateTime.Now;
@@ -147,8 +147,45 @@ public class NotifyPositionTests
         bool shouldAggregate = timestamps.Count > 3;
         Assert.IsTrue(shouldAggregate);
 
-        string aggregatedTitle = $"Slack ({timestamps.Count} 件の新着通知)";
-        Assert.AreEqual("Slack (4 件の新着通知)", aggregatedTitle);
+        var notification = new NotificationModel
+        {
+            AppName = "Slack",
+            Title = "Urgent Deploy Approval Needed",
+            Body = "Please review PR #42"
+        };
+
+        LayoutMath.ApplyAggregation(notification, timestamps.Count);
+
+        Assert.AreEqual("Slack (4 件の新着通知)", notification.Title);
+        Assert.IsTrue(notification.Body.Contains("Urgent Deploy Approval Needed"));
+        Assert.IsFalse(notification.Body.Contains("4 件の新着通知"));
+    }
+
+    [TestMethod]
+    public void TestConvertPhysicalRectToDips_HighDpiScaling()
+    {
+        // 3840x2160 monitor at 200% DPI (192) -> 1920x1080 DIPs
+        var dip200 = LayoutMath.ConvertPhysicalRectToDips(0, 0, 3840, 2080, 192, 192);
+        Assert.AreEqual(0, dip200.Left, 0.01);
+        Assert.AreEqual(0, dip200.Top, 0.01);
+        Assert.AreEqual(1920, dip200.Width, 0.01);
+        Assert.AreEqual(1040, dip200.Height, 0.01);
+
+        // TopCenter card calculation on 200% DPI 4K display (card width 380)
+        double topCenterLeft = dip200.Left + (dip200.Width - 380) / 2;
+        Assert.AreEqual(770, topCenterLeft, 0.01);
+
+        // 150% DPI (144) on 2880x1800 display -> 1920x1200 DIPs
+        var dip150 = LayoutMath.ConvertPhysicalRectToDips(0, 0, 2880, 1740, 144, 144);
+        Assert.AreEqual(1920, dip150.Width, 0.01);
+        Assert.AreEqual(1160, dip150.Height, 0.01);
+
+        // 0 DPI fallback to 96
+        var dipFallback = LayoutMath.ConvertPhysicalRectToDips(100, 50, 1920, 1080, 0, 0);
+        Assert.AreEqual(100, dipFallback.Left, 0.01);
+        Assert.AreEqual(50, dipFallback.Top, 0.01);
+        Assert.AreEqual(1820, dipFallback.Width, 0.01);
+        Assert.AreEqual(1030, dipFallback.Height, 0.01);
     }
 
     [TestMethod]

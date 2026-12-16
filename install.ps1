@@ -32,9 +32,11 @@ if (!(Test-Path $primaryPluginsDir)) {
 
 $targetNotify = Join-Path $primaryPluginsDir "NotifyPosition"
 $targetAccess = Join-Path $primaryPluginsDir "AccessHistory"
+$targetEverything = Join-Path $primaryPluginsDir "Everything"
 
 if (!(Test-Path $targetNotify)) { New-Item -ItemType Directory -Force -Path $targetNotify | Out-Null }
 if (!(Test-Path $targetAccess)) { New-Item -ItemType Directory -Force -Path $targetAccess | Out-Null }
+if (!(Test-Path $targetEverything)) { New-Item -ItemType Directory -Force -Path $targetEverything | Out-Null }
 
 # 2. 実行中の PowerToys および PowerLessToy ホストプロセスを停止
 Write-Host "`n[1/5] 実行中の PowerToys / PowerLessToy プロセスを終了しています..." -ForegroundColor Cyan
@@ -46,17 +48,25 @@ $rid = if ($Architecture -eq "ARM64") { "win-arm64" } else { "win-x64" }
 # 3. リリースパッケージ展開元からの直接配置判定 (src フォルダが存在しない場合のスタンドアロン対応)
 $prebuiltNotify = Join-Path $scriptDir "NotifyPosition"
 $prebuiltAccess = Join-Path $scriptDir "AccessHistory"
-$isPrebuiltPackage = (Test-Path $prebuiltNotify) -or (Test-Path $prebuiltAccess)
+$prebuiltEverything = Join-Path $scriptDir "Everything"
+$isPrebuiltPackage = (Test-Path $prebuiltNotify) -or (Test-Path $prebuiltAccess) -or (Test-Path $prebuiltEverything)
 
 if ($isPrebuiltPackage -and !(Test-Path $srcDir)) {
     Write-Host "`n[2/5] リリースパッケージから直接ファイルを配置しています..." -ForegroundColor Cyan
     if (Test-Path $prebuiltAccess) {
+        if (Test-Path $targetAccess) { Remove-Item -Path "$targetAccess\*" -Recurse -Force -ErrorAction SilentlyContinue }
         Copy-Item -Path "$prebuiltAccess\*" -Destination $targetAccess -Recurse -Force
         Write-Host "  -> AccessHistory を配置しました: $targetAccess" -ForegroundColor Green
     }
     if (Test-Path $prebuiltNotify) {
+        if (Test-Path $targetNotify) { Remove-Item -Path "$targetNotify\*" -Recurse -Force -ErrorAction SilentlyContinue }
         Copy-Item -Path "$prebuiltNotify\*" -Destination $targetNotify -Recurse -Force
         Write-Host "  -> NotifyPosition を配置しました: $targetNotify" -ForegroundColor Green
+    }
+    if (Test-Path $prebuiltEverything) {
+        if (Test-Path $targetEverything) { Remove-Item -Path "$targetEverything\*" -Recurse -Force -ErrorAction SilentlyContinue }
+        Copy-Item -Path "$prebuiltEverything\*" -Destination $targetEverything -Recurse -Force
+        Write-Host "  -> Everything を配置しました: $targetEverything" -ForegroundColor Green
     }
 } else {
     if (!(Test-Path $srcDir)) {
@@ -95,7 +105,7 @@ if ($isPrebuiltPackage -and !(Test-Path $srcDir)) {
         exit 1
     }
 
-    Write-Host "`n[4/5] Community.PowerToys.Run.Plugin.NotifyPosition をビルド中..." -ForegroundColor Cyan
+    Write-Host "`n[4/5] Community.PowerToys.Run.Plugin.NotifyPosition & Everything をビルド中..." -ForegroundColor Cyan
     $notifyPluginDir = Join-Path $srcDir "Community.PowerToys.Run.Plugin.NotifyPosition"
     dotnet build $notifyPluginDir -c Release -p:Platform=$Architecture
     if ($LASTEXITCODE -ne 0) {
@@ -103,10 +113,18 @@ if ($isPrebuiltPackage -and !(Test-Path $srcDir)) {
         exit 1
     }
 
+    $everythingPluginDir = Join-Path $srcDir "Community.PowerToys.Run.Plugin.Everything"
+    dotnet build $everythingPluginDir -c Release -p:Platform=$Architecture
+    if ($LASTEXITCODE -ne 0) {
+        Write-Error "Everything プラグインのビルドに失敗しました。"
+        exit 1
+    }
+
     # 6. プラグインフォルダへ配置
     Write-Host "`n[5/5] プラグインディレクトリへファイルを配置しています..." -ForegroundColor Cyan
 
-    # AccessHistory
+    # AccessHistory (stale DLLs cleanup first)
+    if (Test-Path $targetAccess) { Remove-Item -Path "$targetAccess\*" -Recurse -Force -ErrorAction SilentlyContinue }
     Copy-Item -Path "$tempAccessPublish\*" -Destination $targetAccess -Recurse -Force
     $accessBinDir = Join-Path $accessPluginDir "bin\$Architecture\Release\net10.0-windows10.0.26100.0"
     Copy-Item -Path "$accessBinDir\*" -Destination $targetAccess -Recurse -Force
@@ -116,14 +134,21 @@ if ($isPrebuiltPackage -and !(Test-Path $srcDir)) {
     }
 
     # NotifyPosition
+    if (Test-Path $targetNotify) { Remove-Item -Path "$targetNotify\*" -Recurse -Force -ErrorAction SilentlyContinue }
     Copy-Item -Path "$tempNotifyPublish\*" -Destination $targetNotify -Recurse -Force
     $notifyBinDir = Join-Path $notifyPluginDir "bin\$Architecture\Release\net10.0-windows10.0.26100.0"
     Copy-Item -Path "$notifyBinDir\*" -Destination $targetNotify -Recurse -Force
+
+    # Everything
+    if (Test-Path $targetEverything) { Remove-Item -Path "$targetEverything\*" -Recurse -Force -ErrorAction SilentlyContinue }
+    $everythingBinDir = Join-Path $everythingPluginDir "bin\$Architecture\Release\net10.0-windows10.0.26100.0"
+    Copy-Item -Path "$everythingBinDir\*" -Destination $targetEverything -Recurse -Force
 
     # Legacy フォルダが存在する場合はそちらにも同期
     if (Test-Path $legacyPluginsDir -and $primaryPluginsDir -ne $legacyPluginsDir) {
         Copy-Item -Path $targetNotify -Destination $legacyPluginsDir -Recurse -Force
         Copy-Item -Path $targetAccess -Destination $legacyPluginsDir -Recurse -Force
+        Copy-Item -Path $targetEverything -Destination $legacyPluginsDir -Recurse -Force
     }
 }
 
@@ -170,6 +195,7 @@ $notifyHostExe = Join-Path $targetNotify "PowerLessToy.NotificationHost.exe"
 $notifyPluginDll = Join-Path $targetNotify "Community.PowerToys.Run.Plugin.NotifyPosition.dll"
 $accessExe = Join-Path $targetAccess "PowerLessToy.AccessHistory.App.exe"
 $accessDll = Join-Path $targetAccess "Community.PowerToys.Run.Plugin.AccessHistory.dll"
+$everythingDll = Join-Path $targetEverything "Community.PowerToys.Run.Plugin.Everything.dll"
 
 Write-Host "・プラグイン配置先 (Modern): $targetNotify" -ForegroundColor White
 Write-Host "・インストールアーキ:        $Architecture ($rid)" -ForegroundColor White
@@ -205,7 +231,8 @@ $filesToCheck = @(
     @{ Name = "NotificationHost.exe"; Path = $notifyHostExe },
     @{ Name = "NotifyPosition Plugin DLL"; Path = $notifyPluginDll },
     @{ Name = "AccessHistory.App.exe"; Path = $accessExe },
-    @{ Name = "AccessHistory Plugin DLL"; Path = $accessDll }
+    @{ Name = "AccessHistory Plugin DLL"; Path = $accessDll },
+    @{ Name = "Everything Plugin DLL"; Path = $everythingDll }
 )
 foreach ($f in $filesToCheck) {
     if (Test-Path $f.Path) {

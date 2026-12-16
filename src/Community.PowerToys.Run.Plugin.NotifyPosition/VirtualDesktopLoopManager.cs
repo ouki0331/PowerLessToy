@@ -1,6 +1,6 @@
 using System;
+using System.Collections.Concurrent;
 using System.Diagnostics;
-using System.IO;
 using System.Runtime.InteropServices;
 using System.Threading;
 using Microsoft.Win32;
@@ -97,8 +97,18 @@ public class VirtualDesktopLoopManager : IDisposable
     private const int VK_LWIN = 0x5B;
     private const int VK_RWIN = 0x5C;
 
+    private const uint LLKHF_INJECTED = 0x10;
     private const uint KEYEVENTF_KEYUP = 0x0002;
-    private const int SW_MINIMIZE = 6;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct KBDLLHOOKSTRUCT
+    {
+        public uint vkCode;
+        public uint scanCode;
+        public uint flags;
+        public uint time;
+        public UIntPtr dwExtraInfo;
+    }
 
     [StructLayout(LayoutKind.Sequential)]
     private struct POINT
@@ -169,56 +179,88 @@ public class VirtualDesktopLoopManager : IDisposable
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool SetForegroundWindow(IntPtr hWnd);
-
-    [DllImport("user32.dll")]
-    private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
     #endregion
 
-    private static IVirtualDesktopManagerInternal? _managerInternal;
-    private static bool _comInitAttempted;
-    private static long _lastSwitchTick;
-
+    private readonly object _lifecycleLock = new();
+    private BlockingCollection<int>? _switchQueue;
+    private Thread? _comWorkerThread;
     private Thread? _hookThread;
     private uint _hookThreadId;
     private IntPtr _hookId = IntPtr.Zero;
     private LowLevelKeyboardProc? _proc;
+    private long _lastSwitchTick;
     private bool _disposed;
+
+    // Exclusively owned and accessed on _comWorkerThread
+    private IVirtualDesktopManagerInternal? _managerInternal;
+    private bool _comInitAttempted;
 
     public bool IsRunning => _hookId != IntPtr.Zero;
 
     public void Start()
     {
-        if (IsRunning) return;
-
-        EnsureComInitialized();
-
-        _proc = HookCallback;
-        var readyEvent = new ManualResetEventSlim(false);
-
-        _hookThread = new Thread(() =>
+        lock (_lifecycleLock)
         {
-            _hookThreadId = GetCurrentThreadId();
-            using var curProcess = Process.GetCurrentProcess();
-            using var curModule = curProcess.MainModule;
-            IntPtr moduleHandle = curModule?.ModuleName != null ? GetModuleHandle(curModule.ModuleName) : IntPtr.Zero;
+            if (_disposed || IsRunning) return;
 
-            _hookId = SetWindowsHookEx(WH_KEYBOARD_LL, _proc, moduleHandle, 0);
-            readyEvent.Set();
+            _switchQueue = new BlockingCollection<int>(boundedCapacity: 8);
+            StartComWorkerThread(_switchQueue);
 
-            if (_hookId == IntPtr.Zero)
+            _proc = HookCallback;
+            var readyEvent = new ManualResetEventSlim(false);
+
+            _hookThread = new Thread(() =>
             {
-                Debug.WriteLine($"[VirtualDesktopLoop] Failed to install keyboard hook. Error: {Marshal.GetLastWin32Error()}");
-                return;
-            }
+                _hookThreadId = GetCurrentThreadId();
+                using var curProcess = Process.GetCurrentProcess();
+                using var curModule = curProcess.MainModule;
+                IntPtr moduleHandle = curModule?.ModuleName != null ? GetModuleHandle(curModule.ModuleName) : IntPtr.Zero;
 
-            Debug.WriteLine("[VirtualDesktopLoop] Keyboard hook successfully installed.");
+                _hookId = SetWindowsHookEx(WH_KEYBOARD_LL, _proc, moduleHandle, 0);
+                readyEvent.Set();
 
-            // STA ワーカースレッド用の Windows メッセージループ
-            while (!_disposed && GetMessage(out MSG msg, IntPtr.Zero, 0, 0))
+                if (_hookId == IntPtr.Zero)
+                {
+                    Debug.WriteLine($"[VirtualDesktopLoop] Failed to install keyboard hook. Error: {Marshal.GetLastWin32Error()}");
+                    return;
+                }
+
+                Debug.WriteLine("[VirtualDesktopLoop] Keyboard hook successfully installed.");
+
+                while (!_disposed && GetMessage(out MSG msg, IntPtr.Zero, 0, 0))
+                {
+                    if (msg.message == WM_QUIT) break;
+                    TranslateMessage(ref msg);
+                    DispatchMessage(ref msg);
+                }
+
+                if (_hookId != IntPtr.Zero)
+                {
+                    UnhookWindowsHookEx(_hookId);
+                    _hookId = IntPtr.Zero;
+                }
+            });
+
+            _hookThread.IsBackground = true;
+            _hookThread.SetApartmentState(ApartmentState.STA);
+            _hookThread.Name = "VirtualDesktopLoop-Hook";
+            _hookThread.Start();
+
+            readyEvent.Wait(2000);
+            readyEvent.Dispose();
+        }
+    }
+
+    public void Stop()
+    {
+        lock (_lifecycleLock)
+        {
+            if (_hookThreadId != 0)
             {
-                if (msg.message == WM_QUIT) break;
-                TranslateMessage(ref msg);
-                DispatchMessage(ref msg);
+                PostThreadMessage(_hookThreadId, WM_QUIT, UIntPtr.Zero, IntPtr.Zero);
+                _hookThread?.Join(1000);
+                _hookThread = null;
+                _hookThreadId = 0;
             }
 
             if (_hookId != IntPtr.Zero)
@@ -226,37 +268,72 @@ public class VirtualDesktopLoopManager : IDisposable
                 UnhookWindowsHookEx(_hookId);
                 _hookId = IntPtr.Zero;
             }
+
+            if (_switchQueue != null)
+            {
+                try
+                {
+                    _switchQueue.CompleteAdding();
+                }
+                catch { }
+
+                _comWorkerThread?.Join(1500);
+                _switchQueue.Dispose();
+                _switchQueue = null;
+                _comWorkerThread = null;
+            }
+
+            Debug.WriteLine("[VirtualDesktopLoop] Keyboard hook stopped.");
+        }
+    }
+
+    private void StartComWorkerThread(BlockingCollection<int> queue)
+    {
+        _comWorkerThread = new Thread(() =>
+        {
+            // Initialize and use _managerInternal exclusively on this single dedicated STA thread
+            EnsureComInitializedOnWorkerThread();
+
+            try
+            {
+                foreach (int directionVk in queue.GetConsumingEnumerable())
+                {
+                    try
+                    {
+                        if (directionVk == VK_RIGHT)
+                        {
+                            HandleSwitchRightOnWorker();
+                        }
+                        else if (directionVk == VK_LEFT)
+                        {
+                            HandleSwitchLeftOnWorker();
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        Debug.WriteLine($"[VirtualDesktopLoop] Worker switch failed: {ex.Message}");
+                    }
+                }
+            }
+            catch (OperationCanceledException) { }
+            finally
+            {
+                if (_managerInternal != null && Marshal.IsComObject(_managerInternal))
+                {
+                    try { Marshal.ReleaseComObject(_managerInternal); } catch { }
+                }
+                _managerInternal = null;
+                _comInitAttempted = false;
+            }
         });
 
-        _hookThread.IsBackground = true;
-        _hookThread.SetApartmentState(ApartmentState.STA);
-        _hookThread.Start();
-
-        readyEvent.Wait(2000);
+        _comWorkerThread.IsBackground = true;
+        _comWorkerThread.SetApartmentState(ApartmentState.STA);
+        _comWorkerThread.Name = "VirtualDesktopLoop-ComWorker";
+        _comWorkerThread.Start();
     }
 
-    public void Stop()
-    {
-        if (!IsRunning) return;
-
-        if (_hookThreadId != 0)
-        {
-            PostThreadMessage(_hookThreadId, WM_QUIT, UIntPtr.Zero, IntPtr.Zero);
-            _hookThread?.Join(1000);
-            _hookThread = null;
-            _hookThreadId = 0;
-        }
-
-        if (_hookId != IntPtr.Zero)
-        {
-            UnhookWindowsHookEx(_hookId);
-            _hookId = IntPtr.Zero;
-        }
-
-        Debug.WriteLine("[VirtualDesktopLoop] Keyboard hook stopped.");
-    }
-
-    private static void EnsureComInitialized()
+    private void EnsureComInitializedOnWorkerThread()
     {
         if (_comInitAttempted) return;
         _comInitAttempted = true;
@@ -269,9 +346,19 @@ public class VirtualDesktopLoopManager : IDisposable
             var shell = (IServiceProvider10?)Activator.CreateInstance(shellType);
             if (shell == null) return;
 
-            var serviceGuid = VirtualDesktopGuids.CLSID_VirtualDesktopManagerInternal;
-            var riid = typeof(IVirtualDesktopManagerInternal).GUID;
-            _managerInternal = (IVirtualDesktopManagerInternal?)shell.QueryService(ref serviceGuid, ref riid);
+            try
+            {
+                var serviceGuid = VirtualDesktopGuids.CLSID_VirtualDesktopManagerInternal;
+                var riid = typeof(IVirtualDesktopManagerInternal).GUID;
+                _managerInternal = (IVirtualDesktopManagerInternal?)shell.QueryService(ref serviceGuid, ref riid);
+            }
+            finally
+            {
+                if (Marshal.IsComObject(shell))
+                {
+                    try { Marshal.ReleaseComObject(shell); } catch { }
+                }
+            }
         }
         catch (Exception ex)
         {
@@ -280,11 +367,19 @@ public class VirtualDesktopLoopManager : IDisposable
         }
     }
 
-    private static IntPtr HookCallback(int nCode, IntPtr wParam, IntPtr lParam)
+    private IntPtr HookCallback(int nCode, IntPtr wParam, IntPtr lParam)
     {
         if (nCode >= 0 && (wParam == (IntPtr)WM_KEYDOWN || wParam == (IntPtr)WM_SYSKEYDOWN))
         {
-            int vkCode = Marshal.ReadInt32(lParam);
+            var kbd = Marshal.PtrToStructure<KBDLLHOOKSTRUCT>(lParam);
+
+            // Ignore injected keys (e.g., from FallbackKeySwitch) to prevent self-interception
+            if ((kbd.flags & LLKHF_INJECTED) != 0)
+            {
+                return CallNextHookEx(IntPtr.Zero, nCode, wParam, lParam);
+            }
+
+            int vkCode = (int)kbd.vkCode;
             if (vkCode == VK_LEFT || vkCode == VK_RIGHT)
             {
                 bool isWinDown = (GetAsyncKeyState(VK_LWIN) & 0x8000) != 0 || (GetAsyncKeyState(VK_RWIN) & 0x8000) != 0;
@@ -295,26 +390,25 @@ public class VirtualDesktopLoopManager : IDisposable
                 // Win + Ctrl + Left / Right のみ対象（Alt や Shift が押されている場合は除外）
                 if (isWinDown && isCtrlDown && !isAltDown && !isShiftDown)
                 {
-                    long now = Environment.TickCount64;
-                    if (now - _lastSwitchTick < 280)
+                    // Fast non-blocking registry check inside hook (never invoke COM here)
+                    int count = GetDesktopCountFromRegistry();
+                    if (count > 1)
                     {
-                        // アニメーション中の連打による重複処理を抑制
-                        return (IntPtr)1;
-                    }
+                        int current = GetCurrentDesktopIndexFromRegistry();
+                        bool atEdge = (vkCode == VK_RIGHT && current >= count - 1) ||
+                                      (vkCode == VK_LEFT && current <= 0);
 
-                    if (vkCode == VK_RIGHT)
-                    {
-                        if (HandleSwitchRight())
+                        if (atEdge)
                         {
-                            _lastSwitchTick = now;
-                            return (IntPtr)1; // 端でのループを処理したため、Windows 本体のキー処理を抑制
-                        }
-                    }
-                    else if (vkCode == VK_LEFT)
-                    {
-                        if (HandleSwitchLeft())
-                        {
-                            _lastSwitchTick = now;
+                            long now = Environment.TickCount64;
+                            long last = Interlocked.Read(ref _lastSwitchTick);
+                            if (now - last < 280)
+                            {
+                                return (IntPtr)1;
+                            }
+
+                            Interlocked.Exchange(ref _lastSwitchTick, now);
+                            _switchQueue?.TryAdd(vkCode);
                             return (IntPtr)1;
                         }
                     }
@@ -325,50 +419,33 @@ public class VirtualDesktopLoopManager : IDisposable
         return CallNextHookEx(IntPtr.Zero, nCode, wParam, lParam);
     }
 
-    /// <summary>
-    /// 右方向への切替処理。右端（最後のデスクトップ）にいる場合のみ、先頭（Desktop 0）へ循環切替。
-    /// 端点以外は false を返し、Windows 標準のスムーズな画面切替に委ねます。
-    /// </summary>
-    private static bool HandleSwitchRight()
+    private void HandleSwitchRightOnWorker()
     {
-        int count = GetDesktopCount();
-        if (count <= 1) return false;
+        int count = GetDesktopCountOnWorker();
+        if (count <= 1) return;
 
-        int current = GetCurrentDesktopIndex();
+        int current = GetCurrentDesktopIndexOnWorker();
         if (current >= count - 1)
         {
-            // 右端に到達 -> 最初のデスクトップ (index 0) へループ
-            SwitchToDesktopIndex(0);
-            return true;
+            SwitchToDesktopIndexOnWorker(0, count);
         }
-
-        return false;
     }
 
-    /// <summary>
-    /// 左方向への切替処理。左端（最初のデスクトップ）にいる場合のみ、末尾（Desktop count - 1）へ循環切替。
-    /// 端点以外は false を返し、Windows 標準のスムーズな画面切替に委ねます。
-    /// </summary>
-    private static bool HandleSwitchLeft()
+    private void HandleSwitchLeftOnWorker()
     {
-        int count = GetDesktopCount();
-        if (count <= 1) return false;
+        int count = GetDesktopCountOnWorker();
+        if (count <= 1) return;
 
-        int current = GetCurrentDesktopIndex();
+        int current = GetCurrentDesktopIndexOnWorker();
         if (current <= 0)
         {
-            // 左端に到達 -> 最後のデスクトップ (index count - 1) へループ
-            SwitchToDesktopIndex(count - 1);
-            return true;
+            SwitchToDesktopIndexOnWorker(count - 1, count);
         }
-
-        return false;
     }
 
-    public static int GetDesktopCount()
+    private int GetDesktopCountOnWorker()
     {
-        EnsureComInitialized();
-
+        EnsureComInitializedOnWorkerThread();
         if (_managerInternal != null)
         {
             try
@@ -378,14 +455,12 @@ public class VirtualDesktopLoopManager : IDisposable
             catch { }
         }
 
-        // レジストリからのフォールバック取得
         return GetDesktopCountFromRegistry();
     }
 
-    public static int GetCurrentDesktopIndex()
+    private int GetCurrentDesktopIndexOnWorker()
     {
-        EnsureComInitialized();
-
+        EnsureComInitializedOnWorkerThread();
         if (_managerInternal != null)
         {
             try
@@ -395,19 +470,27 @@ public class VirtualDesktopLoopManager : IDisposable
                 {
                     Guid currentId = currentDesktop.GetId();
                     _managerInternal.GetDesktops(out IObjectArray desktops);
-                    desktops.GetCount(out int count);
-                    var iid = typeof(IVirtualDesktop).GUID;
-
-                    for (int i = 0; i < count; i++)
+                    try
                     {
-                        desktops.GetAt(i, ref iid, out object objDesktop);
-                        if (objDesktop is IVirtualDesktop vd && vd.GetId() == currentId)
+                        desktops.GetCount(out int count);
+                        var iid = typeof(IVirtualDesktop).GUID;
+
+                        for (int i = 0; i < count; i++)
                         {
-                            Marshal.ReleaseComObject(desktops);
-                            return i;
+                            desktops.GetAt(i, ref iid, out object objDesktop);
+                            if (objDesktop is IVirtualDesktop vd && vd.GetId() == currentId)
+                            {
+                                return i;
+                            }
                         }
                     }
-                    Marshal.ReleaseComObject(desktops);
+                    finally
+                    {
+                        if (Marshal.IsComObject(desktops))
+                        {
+                            try { Marshal.ReleaseComObject(desktops); } catch { }
+                        }
+                    }
                 }
             }
             catch { }
@@ -416,18 +499,28 @@ public class VirtualDesktopLoopManager : IDisposable
         return GetCurrentDesktopIndexFromRegistry();
     }
 
-    public static void SwitchToDesktopIndex(int index)
+    private void SwitchToDesktopIndexOnWorker(int index, int desktopCount)
     {
-        EnsureComInitialized();
+        EnsureComInitializedOnWorkerThread();
 
         if (_managerInternal != null)
         {
             try
             {
                 _managerInternal.GetDesktops(out IObjectArray desktops);
-                var iid = typeof(IVirtualDesktop).GUID;
-                desktops.GetAt(index, ref iid, out object objDesktop);
-                Marshal.ReleaseComObject(desktops);
+                object? objDesktop = null;
+                try
+                {
+                    var iid = typeof(IVirtualDesktop).GUID;
+                    desktops.GetAt(index, ref iid, out objDesktop);
+                }
+                finally
+                {
+                    if (Marshal.IsComObject(desktops))
+                    {
+                        try { Marshal.ReleaseComObject(desktops); } catch { }
+                    }
+                }
 
                 if (objDesktop is IVirtualDesktop desktop)
                 {
@@ -451,11 +544,6 @@ public class VirtualDesktopLoopManager : IDisposable
                     _managerInternal.WaitForAnimationToComplete();
                     _managerInternal.SwitchDesktopWithAnimation(desktop);
                     _managerInternal.WaitForAnimationToComplete();
-
-                    if (hWnd != IntPtr.Zero)
-                    {
-                        ShowWindow(hWnd, SW_MINIMIZE);
-                    }
                     return;
                 }
             }
@@ -465,37 +553,40 @@ public class VirtualDesktopLoopManager : IDisposable
             }
         }
 
-        // フォールバック: キーボードシミュレーションによる端から端への一括ジャンプ
-        FallbackKeySwitch(index);
+        FallbackKeySwitch(index, desktopCount);
     }
 
-    private static void FallbackKeySwitch(int targetIndex)
+    public static int GetDesktopCount()
     {
-        int count = GetDesktopCount();
+        return GetDesktopCountFromRegistry();
+    }
+
+    public static int GetCurrentDesktopIndex()
+    {
+        return GetCurrentDesktopIndexFromRegistry();
+    }
+
+    private static void FallbackKeySwitch(int targetIndex, int count)
+    {
         if (count <= 1) return;
 
-        // targetIndex が 0 の場合: 右端から左端へ移動するため Win+Ctrl+Left を (count - 1) 回送信
-        // targetIndex が count-1 の場合: 左端から右端へ移動するため Win+Ctrl+Right を (count - 1) 回送信
         byte directionKey = (byte)(targetIndex == 0 ? VK_LEFT : VK_RIGHT);
         int steps = count - 1;
 
-        ThreadPool.QueueUserWorkItem(_ =>
+        keybd_event(VK_LWIN, 0, 0, UIntPtr.Zero);
+        keybd_event(VK_CONTROL, 0, 0, UIntPtr.Zero);
+        Thread.Sleep(30);
+
+        for (int i = 0; i < steps; i++)
         {
-            keybd_event(VK_LWIN, 0, 0, UIntPtr.Zero);
-            keybd_event(VK_CONTROL, 0, 0, UIntPtr.Zero);
+            keybd_event(directionKey, 0, 0, UIntPtr.Zero);
             Thread.Sleep(30);
+            keybd_event(directionKey, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
+            Thread.Sleep(50);
+        }
 
-            for (int i = 0; i < steps; i++)
-            {
-                keybd_event(directionKey, 0, 0, UIntPtr.Zero);
-                Thread.Sleep(30);
-                keybd_event(directionKey, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
-                Thread.Sleep(50);
-            }
-
-            keybd_event(VK_CONTROL, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
-            keybd_event(VK_LWIN, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
-        });
+        keybd_event(VK_CONTROL, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
+        keybd_event(VK_LWIN, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
     }
 
     private static int GetDesktopCountFromRegistry()
@@ -532,7 +623,6 @@ public class VirtualDesktopLoopManager : IDisposable
                 byte[]? currentBytes = key.GetValue("CurrentVirtualDesktop") as byte[];
                 if (currentBytes == null || currentBytes.Length < 16)
                 {
-                    // SessionInfo から取得
                     int sessionId = Process.GetCurrentProcess().SessionId;
                     using var sessionKey = Registry.CurrentUser.OpenSubKey($@"Software\Microsoft\Windows\CurrentVersion\Explorer\SessionInfo\{sessionId}\VirtualDesktops");
                     currentBytes = sessionKey?.GetValue("CurrentVirtualDesktop") as byte[];

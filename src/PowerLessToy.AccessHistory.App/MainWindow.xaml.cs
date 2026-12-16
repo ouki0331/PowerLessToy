@@ -55,7 +55,10 @@ public partial class MainWindow : Window
             SmbList.ItemsSource = smb;
             WslList.ItemsSource = wsl;
 
-            AccessHistoryLogger.LogDebug($"MainWindow.LoadMainLists: Local={local.Count}, SMB={smb.Count}, WSL={wsl.Count}");
+            var counts = _db.GetCountsBySource();
+            StatusText.Text = $"記録数: 合計 {counts.Total} 件 (Local: {counts.Local} / SMB: {counts.Smb} / WSL: {counts.Wsl}) • バックグラウンド監視中 • ダブルクリックで開く • 右クリックでメニューを表示 • ESCまたは枠外クリックで閉じる";
+
+            AccessHistoryLogger.LogDebug($"MainWindow.LoadMainLists: Local={local.Count}, SMB={smb.Count}, WSL={wsl.Count}, TotalDb={counts.Total}");
         }
         catch (Exception ex)
         {

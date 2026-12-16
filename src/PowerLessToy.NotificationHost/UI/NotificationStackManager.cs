@@ -21,6 +21,9 @@ public class NotificationStackManager
     [DllImport("user32.dll")] private static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint dwFlags);
     [DllImport("user32.dll")] private static extern IntPtr MonitorFromPoint(POINT pt, uint dwFlags);
     [DllImport("user32.dll")] private static extern bool GetMonitorInfo(IntPtr hMonitor, ref MONITORINFO lpmi);
+    [DllImport("shcore.dll")] private static extern int GetDpiForMonitor(IntPtr hmonitor, int dpiType, out uint dpiX, out uint dpiY);
+
+    private const int MDT_EFFECTIVE_DPI = 0;
 
     private const uint MONITOR_DEFAULTTOPRIMARY = 0x00000001;
     private const uint MONITOR_DEFAULTTONEAREST = 0x00000002;
@@ -97,8 +100,7 @@ public class NotificationStackManager
                 if (timestamps.Count > 3)
                 {
                     NotifyPositionLogger.Info($"Aggregation active for '{notification.AppName}': {timestamps.Count} messages in last 10s. Aggregating.", nameof(NotificationStackManager));
-                    notification.Title = $"{notification.AppName} ({timestamps.Count} 件の新着通知)";
-                    notification.Body = $"短時間に多数の通知を受信しました。\n最新: {notification.Title}";
+                    LayoutMath.ApplyAggregation(notification, timestamps.Count);
                 }
             }
 
@@ -246,6 +248,19 @@ public class NotificationStackManager
         }
     }
 
+    public static Rect ConvertPhysicalRectToDips(RECT physicalWork, uint dpiX, uint dpiY)
+    {
+        var dipRect = LayoutMath.ConvertPhysicalRectToDips(
+            physicalWork.Left,
+            physicalWork.Top,
+            physicalWork.Right,
+            physicalWork.Bottom,
+            dpiX,
+            dpiY);
+
+        return new Rect(dipRect.Left, dipRect.Top, dipRect.Width, dipRect.Height);
+    }
+
     public static Rect GetTargetWorkArea(string monitorSelection)
     {
         try
@@ -276,12 +291,23 @@ public class NotificationStackManager
             var mi = new MONITORINFO { cbSize = Marshal.SizeOf(typeof(MONITORINFO)) };
             if (GetMonitorInfo(hMonitor, ref mi))
             {
-                return new Rect(
-                    mi.rcWork.Left,
-                    mi.rcWork.Top,
-                    mi.rcWork.Right - mi.rcWork.Left,
-                    mi.rcWork.Bottom - mi.rcWork.Top
-                );
+                uint dpiX = 96;
+                uint dpiY = 96;
+                try
+                {
+                    if (GetDpiForMonitor(hMonitor, MDT_EFFECTIVE_DPI, out uint dx, out uint dy) == 0 && dx > 0 && dy > 0)
+                    {
+                        dpiX = dx;
+                        dpiY = dy;
+                    }
+                }
+                catch
+                {
+                    dpiX = 96;
+                    dpiY = 96;
+                }
+
+                return ConvertPhysicalRectToDips(mi.rcWork, dpiX, dpiY);
             }
         }
         catch (Exception ex)

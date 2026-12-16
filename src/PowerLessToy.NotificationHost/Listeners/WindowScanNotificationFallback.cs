@@ -21,6 +21,7 @@ public class WindowScanNotificationFallback : INotificationSource
     private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
     [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hWnd);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
     [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
     [DllImport("user32.dll")] private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
@@ -105,6 +106,72 @@ public class WindowScanNotificationFallback : INotificationSource
         }
     }
 
+    private static readonly string[] KnownToastTitles =
+    {
+        "New notification",
+        "新しい通知",
+        "新通知"
+    };
+
+    private static readonly string[] ExcludedFlyoutTitleFragments =
+    {
+        "Notification Center",
+        "通知センター",
+        "Action Center",
+        "アクション センター",
+        "Quick settings",
+        "クイック設定",
+        "Control Center",
+        "Start",
+        "スタート",
+        "Search",
+        "検索",
+        "Taskbar",
+        "タスク バー",
+        "overflow",
+        "Volume",
+        "音量",
+        "Network",
+        "Bluetooth",
+        "Calendar",
+        "カレンダー"
+    };
+
+    internal static bool IsKnownToastWindow(string className, string processName, string windowTitle)
+    {
+        if (string.IsNullOrWhiteSpace(windowTitle))
+        {
+            return false;
+        }
+
+        foreach (var excluded in ExcludedFlyoutTitleFragments)
+        {
+            if (windowTitle.Contains(excluded, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+        }
+
+        foreach (var title in KnownToastTitles)
+        {
+            if (windowTitle.Contains(title, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        if ((className.Contains("CoreWindow", StringComparison.OrdinalIgnoreCase) ||
+             className.Contains("DesktopWindowContentBridge", StringComparison.OrdinalIgnoreCase) ||
+             className.Contains("XamlExplorerHostIslandWindow", StringComparison.OrdinalIgnoreCase)) &&
+            (windowTitle.Contains("notification", StringComparison.OrdinalIgnoreCase) ||
+             windowTitle.Contains("通知", StringComparison.OrdinalIgnoreCase)))
+        {
+            return true;
+        }
+
+        return false;
+    }
+
     private void ScanWindows(CancellationToken token)
     {
         var visibleHandles = new HashSet<IntPtr>();
@@ -158,6 +225,15 @@ public class WindowScanNotificationFallback : INotificationSource
 
                 if (!isCandidateProcess) return true;
 
+                var titleSb = new StringBuilder(256);
+                GetWindowText(hWnd, titleSb, titleSb.Capacity);
+                string windowTitle = titleSb.ToString();
+
+                if (!IsKnownToastWindow(className, processName, windowTitle))
+                {
+                    return true;
+                }
+
                 GetWindowRect(hWnd, out RECT rect);
                 int w = rect.Right - rect.Left;
                 int h = rect.Bottom - rect.Top;
@@ -165,7 +241,7 @@ public class WindowScanNotificationFallback : INotificationSource
                 int sw = GetSystemMetrics(SM_CXSCREEN);
                 int sh = GetSystemMetrics(SM_CYSCREEN);
 
-                string debugWindowInfo = $"HWND=0x{hWnd.ToInt64():X8}, Class='{className}', Process='{processName}', PID={pid}, Rect=({rect.Left},{rect.Top} {w}x{h})";
+                string debugWindowInfo = $"HWND=0x{hWnd.ToInt64():X8}, Title='{windowTitle}', Class='{className}', Process='{processName}', PID={pid}, Rect=({rect.Left},{rect.Top} {w}x{h})";
 
                 if (w > sw * 0.6 || h > sh * 0.6)
                 {
@@ -222,7 +298,8 @@ public class WindowScanNotificationFallback : INotificationSource
         }
 
         // IMPORTANT REQUIREMENT: Read content BEFORE pushing window off-screen!
-        Task.Run(() =>
+        // UIAutomation must execute on a dedicated STA thread rather than an MTA ThreadPool worker.
+        var staThread = new Thread(() =>
         {
             try
             {
@@ -252,6 +329,10 @@ public class WindowScanNotificationFallback : INotificationSource
                 NotifyPositionLogger.Error($"Exception while reading from candidate {windowInfo}", ex, nameof(WindowScanNotificationFallback));
             }
         });
+        staThread.SetApartmentState(ApartmentState.STA);
+        staThread.IsBackground = true;
+        staThread.Name = "NotifyPosition-UiaReader";
+        staThread.Start();
     }
 
     private NotificationModel? ReadFromWindow(IntPtr hWnd)
